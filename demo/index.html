@@ -1,0 +1,904 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PCBA 缺陷检测 Demo · DINOv3 ViT-S</title>
+  <style>
+    :root {
+      --bg: #0f1419; --panel: #1a2332; --border: #2d3a4d;
+      --text: #e7edf5; --muted: #8fa3b8; --accent: #3b82f6;
+      --danger: #ef4444; --gold: #fbbf24;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: "Segoe UI", system-ui, sans-serif; background: var(--bg); color: var(--text); min-height: 100vh; }
+    header { padding: 14px 20px; border-bottom: 1px solid var(--border); background: var(--panel); }
+    header h1 { margin: 0 0 4px; font-size: 1.15rem; }
+    header p { margin: 0; color: var(--muted); font-size: 0.85rem; }
+    .toolbar { padding: 12px 20px; background: var(--panel); border-bottom: 1px solid var(--border); display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    .tab { padding: 8px 14px; border: 1px solid var(--border); background: var(--bg); color: var(--text); border-radius: 6px; cursor: pointer; font-size: 0.85rem; }
+    .tab.active { border-color: var(--accent); background: #1e3a5f; color: #fff; }
+    .controls { display: none; flex-wrap: wrap; gap: 16px; align-items: flex-end; padding: 14px 20px; background: var(--panel); border-bottom: 1px solid var(--border); }
+    .controls.visible { display: flex; }
+    label { font-size: 0.8rem; color: var(--muted); display: block; margin-bottom: 4px; }
+    select { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 7px 10px; min-width: 240px; max-width: 100%; }
+    .btn { padding: 8px 16px; border: none; border-radius: 6px; background: var(--accent); color: #fff; cursor: pointer; font-size: 0.85rem; }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn.ready { background: #16a34a; box-shadow: 0 0 0 2px rgba(22, 163, 74, 0.35); }
+    .btn.busy { background: #64748b; }
+    .slider-wrap { min-width: 220px; flex: 1; }
+    .slider-row { display: flex; align-items: center; gap: 10px; }
+    .slider-row input { flex: 1; accent-color: var(--accent); }
+    .thr-val { font-variant-numeric: tabular-nums; font-weight: 600; color: var(--gold); min-width: 44px; text-align: right; }
+    .stats { display: flex; flex-wrap: wrap; gap: 12px; font-size: 0.8rem; color: var(--muted); width: 100%; }
+    .stats strong { color: var(--text); }
+    .toggles { display: flex; flex-wrap: wrap; gap: 14px; }
+    .toggles label { display: flex; align-items: center; gap: 6px; cursor: pointer; margin: 0; color: var(--text); }
+    main { padding: 12px 20px 24px; display: grid; grid-template-columns: 1fr 1fr; gap: 12px; max-width: 1400px; margin: 0 auto; }
+    @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+    .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+    .panel-head { padding: 8px 12px; font-size: 0.8rem; font-weight: 600; border-bottom: 1px solid var(--border); color: var(--gold); }
+    .canvas-wrap { position: relative; background: #000; line-height: 0; max-height: 70vh; overflow: auto; }
+    .canvas-wrap img { width: 100%; height: auto; display: block; max-height: 70vh; object-fit: contain; }
+    .overlay-canvas { position: absolute; left: 0; top: 0; width: 100%; height: 100%; pointer-events: none; }
+    .legend { padding: 8px 12px; font-size: 0.75rem; color: var(--muted); border-top: 1px solid var(--border); }
+    .loading, .error { padding: 32px 20px; text-align: center; color: var(--muted); grid-column: 1 / -1; }
+    .error { color: var(--danger); }
+    .hint { font-size: 0.75rem; color: var(--muted); margin-top: 4px; }
+    #uploadControls { flex-direction: column; align-items: stretch; gap: 12px; }
+    .upload-row { display: flex; flex-wrap: wrap; gap: 12px; align-items: stretch; width: 100%; }
+    .drop-zone {
+      flex: 1; min-width: 220px; min-height: 140px;
+      border: 2px dashed var(--border); border-radius: 10px;
+      background: var(--bg); cursor: pointer;
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      gap: 8px; padding: 16px; text-align: center;
+      transition: border-color 0.15s, background 0.15s, transform 0.1s;
+      position: relative; overflow: hidden;
+    }
+    .drop-zone:hover { border-color: #4b6a8a; background: #121a24; }
+    .drop-zone.dragover { border-color: var(--accent); background: #152238; transform: scale(1.01); }
+    .drop-zone.filled { border-style: solid; border-color: #3d5a73; padding: 0; }
+    .drop-zone.gold-zone.filled { border-color: rgba(251, 191, 36, 0.55); }
+    .drop-zone.test-zone.filled { border-color: rgba(59, 130, 246, 0.55); }
+    .drop-zone input[type="file"] { display: none; }
+    .drop-icon { font-size: 1.6rem; line-height: 1; opacity: 0.75; }
+    .drop-title { font-size: 0.9rem; font-weight: 600; color: var(--text); margin: 0; }
+    .drop-sub { font-size: 0.75rem; color: var(--muted); margin: 0; max-width: 220px; }
+    .drop-preview {
+      width: 100%; height: 140px; object-fit: contain;
+      background: #000; display: none;
+    }
+    .drop-zone.filled .drop-empty { display: none; }
+    .drop-zone.filled .drop-preview { display: block; }
+    .drop-meta {
+      position: absolute; left: 0; right: 0; bottom: 0;
+      padding: 6px 10px; font-size: 0.72rem;
+      background: linear-gradient(transparent, rgba(0,0,0,0.82));
+      color: #e7edf5; text-align: left;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      display: none;
+    }
+    .drop-zone.filled .drop-meta { display: block; }
+    .upload-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    .btn-secondary {
+      padding: 8px 14px; border: 1px solid var(--border); border-radius: 6px;
+      background: transparent; color: var(--muted); cursor: pointer; font-size: 0.82rem;
+    }
+    .btn-secondary:hover { color: var(--text); border-color: #4b6a8a; }
+    .edge-wrap { min-width: 260px; }
+    .edge-wrap select { min-width: 260px; max-width: 100%; margin-top: 2px; }
+    .weight-wrap { min-width: 280px; }
+    .weight-wrap select { min-width: 280px; max-width: 100%; margin-top: 2px; }
+    .weight-row { display: flex; gap: 8px; align-items: center; margin-top: 2px; }
+    .weight-row select { flex: 1; min-width: 220px; }
+    .btn-icon {
+      padding: 7px 10px; border: 1px solid var(--border); border-radius: 6px;
+      background: var(--bg); color: var(--muted); cursor: pointer; font-size: 0.82rem;
+      white-space: nowrap;
+    }
+    .btn-icon:hover { color: var(--text); border-color: #4b6a8a; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>PCBA Gold vs Test · 在线阈值 Demo</h1>
+    <p>DINOv3 ViT-S/16 · 上传自定义金版/测试图 · 拖动阈值实时看框</p>
+  </header>
+
+  <div class="toolbar">
+    <button type="button" class="tab active" data-mode="preset">预设样本</button>
+    <button type="button" class="tab" data-mode="upload">自定义上传</button>
+  </div>
+
+  <div id="presetControls" class="controls visible">
+    <div>
+      <label for="sampleSelect">选择样本</label>
+      <select id="sampleSelect"></select>
+    </div>
+  </div>
+
+  <div id="uploadControls" class="controls">
+    <div class="upload-row">
+      <div class="drop-zone gold-zone" id="goldDrop" tabindex="0" role="button" aria-label="拖入或点击上传金版">
+        <input type="file" id="goldFile" accept="image/*" />
+        <div class="drop-empty">
+          <div class="drop-icon">🟡</div>
+          <p class="drop-title">金版 Gold</p>
+          <p class="drop-sub">拖放图片到这里，或点击选择</p>
+        </div>
+        <img class="drop-preview" id="goldPreview" alt="gold preview" />
+        <div class="drop-meta" id="goldMeta"></div>
+      </div>
+      <div class="drop-zone test-zone" id="testDrop" tabindex="0" role="button" aria-label="拖入或点击上传测试图">
+        <input type="file" id="testFile" accept="image/*" />
+        <div class="drop-empty">
+          <div class="drop-icon">🔵</div>
+          <p class="drop-title">测试图 Test</p>
+          <p class="drop-sub">拖放图片到这里，或点击选择</p>
+        </div>
+        <img class="drop-preview" id="testPreview" alt="test preview" />
+        <div class="drop-meta" id="testMeta"></div>
+      </div>
+    </div>
+    <div class="upload-actions">
+      <button type="button" class="btn" id="runBtn">运行检测</button>
+      <button type="button" class="btn-secondary" id="clearUploadBtn">清空</button>
+      <span class="hint" id="uploadHint">点「自定义上传」→ 左右各拖一张 → 框内出现缩略图 → 点绿色「运行检测」</span>
+    </div>
+  </div>
+
+  <div class="controls visible" id="vizControls">
+    <div class="weight-wrap">
+      <label for="weightSelect">模型权重</label>
+      <div class="weight-row">
+        <select id="weightSelect"></select>
+        <button type="button" class="btn-icon" id="refreshWeightsBtn" title="重新扫描 dinov3_weight / runs">刷新</button>
+      </div>
+      <span class="hint" id="weightHint">切换原版各 size / LoRA 对比效果</span>
+    </div>
+    <div class="edge-wrap">
+      <label for="edgeSize">推理精度 edge-size（短边）</label>
+      <select id="edgeSize"></select>
+      <span class="hint" id="edgeSizeHint">672 默认 · 越高 patch 越小，小缺陷越好，但更慢</span>
+    </div>
+    <div class="edge-wrap">
+      <label for="segMode">分割模式</label>
+      <select id="segMode">
+        <option value="fixed">固定阈值</option>
+        <option value="adaptive_mean">自适应二值化 · 局部均值</option>
+        <option value="adaptive_gauss">自适应二值化 · 高斯加权</option>
+        <option value="otsu">Otsu 自动阈值</option>
+      </select>
+      <span class="hint" id="segModeHint">固定：全局 threshold；自适应：类似 OpenCV adaptiveThreshold</span>
+    </div>
+    <div class="slider-wrap" id="fixedThrWrap">
+      <label for="threshold" id="thresholdLabel">阈值 threshold</label>
+      <div class="slider-row">
+        <input type="range" id="threshold" min="0" max="1000" value="300" step="1" />
+        <span class="thr-val" id="thrDisplay">0.300</span>
+      </div>
+    </div>
+    <div class="slider-wrap" id="adaptiveWrap" style="display:none;">
+      <label for="adaptBlock">邻域 block（奇数）</label>
+      <div class="slider-row">
+        <input type="range" id="adaptBlock" min="3" max="15" value="5" step="2" />
+        <span class="thr-val" id="adaptBlockDisp">5</span>
+      </div>
+      <label for="adaptC" style="margin-top:8px;">偏移 C（越大越严，缺陷需更高于局部）</label>
+      <div class="slider-row">
+        <input type="range" id="adaptC" min="-100" max="100" value="0" step="1" />
+        <span class="thr-val" id="adaptCDisp">0.000</span>
+      </div>
+      <label for="adaptFloor" style="margin-top:8px;">绝对底阈值 floor（过滤背景）</label>
+      <div class="slider-row">
+        <input type="range" id="adaptFloor" min="0" max="500" value="20" step="1" />
+        <span class="thr-val" id="adaptFloorDisp">0.020</span>
+      </div>
+    </div>
+    <div class="toggles">
+      <label><input type="checkbox" id="showHeat" checked /> 热力图</label>
+      <label><input type="checkbox" id="showBoxes" checked /> 缺陷框</label>
+      <label><input type="checkbox" id="patchBoxes" /> 按 patch 画框</label>
+      <label><input type="checkbox" id="showMask" /> 显示二值掩膜</label>
+    </div>
+    <div class="stats" id="stats"></div>
+  </div>
+
+  <main id="main">
+    <div class="loading">请选择样本或上传图片…</div>
+  </main>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    let meta = null, patchGrid = null, goldImg = null, testImg = null;
+    let currentMode = "preset";
+    let edgeSizeOptions = [];
+    let weightOptions = [];
+
+    function getSelectedEdgeSize() {
+      return parseInt($("edgeSize").value, 10) || 672;
+    }
+
+    function getSelectedWeightsId() {
+      return $("weightSelect").value || "dinov3_vits16_pretrain_lvd1689m-08c60483";
+    }
+
+    function updateEdgeHint() {
+      const val = getSelectedEdgeSize();
+      const opt = edgeSizeOptions.find(o => o.value === val);
+      $("edgeSizeHint").textContent = opt
+        ? `${opt.label} · ${opt.hint}`
+        : `edge-size ${val} · 越高越细、越慢`;
+    }
+
+    function updateWeightHint() {
+      const id = getSelectedWeightsId();
+      const opt = weightOptions.find(o => o.id === id);
+      if (!opt) { $("weightHint").textContent = id; return; }
+      const model = opt.model ? ` · ${opt.model}` : "";
+      $("weightHint").textContent = `${opt.label}${model} · ${opt.hint}`;
+    }
+
+    function populateEdgeSizeOptions(options, defaultVal) {
+      edgeSizeOptions = options || [];
+      const sel = $("edgeSize");
+      sel.innerHTML = "";
+      edgeSizeOptions.forEach(o => {
+        const opt = document.createElement("option");
+        opt.value = o.value;
+        opt.textContent = `${o.label} — ${o.hint}`;
+        sel.appendChild(opt);
+      });
+      sel.value = String(defaultVal || 672);
+      updateEdgeHint();
+    }
+
+    function populateWeightOptions(options, defaultId, keepCurrent) {
+      const prev = keepCurrent ? ($("weightSelect") && $("weightSelect").value) : null;
+      weightOptions = (options || []).filter(o => o.available !== false);
+      const all = options || [];
+      const sel = $("weightSelect");
+      sel.innerHTML = "";
+      all.forEach(o => {
+        const opt = document.createElement("option");
+        opt.value = o.id;
+        const tag = o.model ? ` [${o.model.replace("dinov3-", "")}]` : "";
+        opt.textContent = o.available === false
+          ? `${o.label}${tag}（未找到）`
+          : `${o.label}${tag}`;
+        opt.disabled = o.available === false;
+        sel.appendChild(opt);
+      });
+      const candidates = [prev, defaultId, "dinov3_vits16_pretrain_lvd1689m-08c60483", "pretrained"];
+      for (const c of candidates) {
+        if (c && weightOptions.some(o => o.id === c)) { sel.value = c; break; }
+      }
+      if (!sel.value && weightOptions.length) sel.value = weightOptions[0].id;
+      updateWeightHint();
+    }
+
+    async function refreshWeightOptions() {
+      const btn = $("refreshWeightsBtn");
+      if (btn) { btn.disabled = true; btn.textContent = "扫描中…"; }
+      try {
+        let data = null;
+        let resp = await fetch("/api/weights");
+        if (resp.ok) {
+          data = await resp.json();
+        } else {
+          // Old server without /api/weights — fall back to /api/config
+          resp = await fetch("/api/config");
+          const text = await resp.text();
+          try { data = JSON.parse(text); }
+          catch (_) {
+            throw new Error(
+              "服务端太旧，没有 /api/weights。请重启: python3 run_demo.py --preload"
+            );
+          }
+          if (!resp.ok) throw new Error(data.error || ("HTTP " + resp.status));
+        }
+        populateWeightOptions(data.weight_options || [], data.default_weights_id, true);
+        updateWeightHint();
+        $("weightHint").textContent =
+          `已刷新 · ${weightOptions.length} 个可用 · ` + ($("weightHint").textContent || "");
+      } catch (e) {
+        alert("刷新权重失败：" + e.message);
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = "刷新"; }
+      }
+    }
+
+    function heatColor(t) {
+      const r = Math.min(255, Math.max(0, Math.round(255 * (t - 0.5) * 2)));
+      const g = Math.min(255, Math.max(0, Math.round(255 * (1 - Math.abs(t - 0.5) * 2))));
+      const b = Math.min(255, Math.max(0, Math.round(255 * (0.5 - t) * 2)));
+      return [r, g, b];
+    }
+
+    function getSegMode() {
+      return ($("segMode") && $("segMode").value) || "fixed";
+    }
+
+    function syncSegModeUI() {
+      const mode = getSegMode();
+      const adaptive = mode.startsWith("adaptive");
+      if ($("adaptiveWrap")) $("adaptiveWrap").style.display = adaptive ? "" : "none";
+      if ($("fixedThrWrap")) $("fixedThrWrap").style.display = adaptive ? "none" : "";
+      if ($("threshold")) {
+        const isOtsu = mode === "otsu";
+        $("threshold").disabled = isOtsu;
+        $("threshold").style.opacity = isOtsu ? "0.35" : "1";
+      }
+      if ($("thresholdLabel")) {
+        $("thresholdLabel").textContent = mode === "otsu" ? "Otsu 阈值（自动）" : "阈值 threshold";
+      }
+      const hints = {
+        fixed: "固定：全局 threshold 切热力图",
+        adaptive_mean: "自适应：每个 patch 与局部均值比较（类似 OpenCV MEAN_C）",
+        adaptive_gauss: "自适应：局部高斯加权均值（类似 OpenCV GAUSSIAN_C）",
+        otsu: "Otsu：按热力直方图自动选全局阈值",
+      };
+      if ($("segModeHint")) $("segModeHint").textContent = hints[mode] || "";
+      if (adaptive) {
+        if ($("adaptBlockDisp")) $("adaptBlockDisp").textContent = String(parseInt($("adaptBlock").value, 10));
+        if ($("adaptCDisp")) $("adaptCDisp").textContent = (parseInt($("adaptC").value, 10) / 1000).toFixed(3);
+        if ($("adaptFloorDisp")) $("adaptFloorDisp").textContent = (parseInt($("adaptFloor").value, 10) / 1000).toFixed(3);
+      }
+    }
+
+    function gaussianKernel1d(radius, sigma) {
+      const k = [];
+      let sum = 0;
+      for (let i = -radius; i <= radius; i++) {
+        const v = Math.exp(-(i * i) / (2 * sigma * sigma));
+        k.push(v);
+        sum += v;
+      }
+      return k.map(v => v / sum);
+    }
+
+    /** OpenCV-like adaptiveThreshold on patch grid. Defects = high values. */
+    function adaptiveMask(mode) {
+      const [gh, gw] = meta.grid_size;
+      const block = Math.max(3, parseInt($("adaptBlock").value, 10) | 1);
+      const radius = Math.floor(block / 2);
+      const C = parseInt($("adaptC").value, 10) / 1000;
+      const floor = parseInt($("adaptFloor").value, 10) / 1000;
+      const mask = new Array(gh * gw).fill(false);
+      const useGauss = mode === "adaptive_gauss";
+      const g1d = useGauss ? gaussianKernel1d(radius, Math.max(0.5, radius / 2)) : null;
+
+      for (let i = 0; i < gh; i++) {
+        for (let j = 0; j < gw; j++) {
+          let num = 0, den = 0;
+          for (let di = -radius; di <= radius; di++) {
+            const ni = Math.min(gh - 1, Math.max(0, i + di));
+            for (let dj = -radius; dj <= radius; dj++) {
+              const nj = Math.min(gw - 1, Math.max(0, j + dj));
+              const w = useGauss ? g1d[di + radius] * g1d[dj + radius] : 1;
+              num += w * patchGrid[ni * gw + nj];
+              den += w;
+            }
+          }
+          const local = num / (den || 1);
+          // OpenCV: src > (localMean - C). For anomaly maps C>0 means stricter.
+          const v = patchGrid[i * gw + j];
+          mask[i * gw + j] = v >= floor && v > (local - C);
+        }
+      }
+      return { mask, threshold: null, label: `adapt block=${block} C=${C.toFixed(3)} floor=${floor.toFixed(3)}` };
+    }
+
+    function otsuThreshold(values) {
+      const n = values.length;
+      if (!n) return 0;
+      let vmin = Infinity, vmax = -Infinity;
+      for (let i = 0; i < n; i++) {
+        const v = values[i];
+        if (v < vmin) vmin = v;
+        if (v > vmax) vmax = v;
+      }
+      if (vmax - vmin < 1e-12) return vmin;
+      const bins = 256;
+      const hist = new Float64Array(bins);
+      const scale = (bins - 1) / (vmax - vmin);
+      for (let i = 0; i < n; i++) {
+        hist[Math.min(bins - 1, Math.round((values[i] - vmin) * scale))]++;
+      }
+      let sum = 0;
+      for (let i = 0; i < bins; i++) sum += i * hist[i];
+      let sumB = 0, wB = 0, maxVar = -1, best = 0;
+      const total = n;
+      for (let t = 0; t < bins; t++) {
+        wB += hist[t];
+        if (!wB) continue;
+        const wF = total - wB;
+        if (!wF) break;
+        sumB += t * hist[t];
+        const mB = sumB / wB;
+        const mF = (sum - sumB) / wF;
+        const between = wB * wF * (mB - mF) * (mB - mF);
+        if (between > maxVar) { maxVar = between; best = t; }
+      }
+      return vmin + best / scale;
+    }
+
+    function buildDefectMask() {
+      const mode = getSegMode();
+      const [gh, gw] = meta.grid_size;
+      if (mode === "adaptive_mean" || mode === "adaptive_gauss") {
+        return adaptiveMask(mode);
+      }
+      let thr;
+      if (mode === "otsu") {
+        thr = otsuThreshold(patchGrid);
+        if ($("thrDisplay")) $("thrDisplay").textContent = thr.toFixed(3);
+      } else {
+        thr = parseInt($("threshold").value, 10) / 1000;
+      }
+      const mask = patchGrid.map(v => v >= thr);
+      return { mask, threshold: thr, label: mode === "otsu" ? `otsu=${thr.toFixed(3)}` : `thr=${thr.toFixed(3)}` };
+    }
+
+    function connectedComponents(mask, gh, gw) {
+      const labels = new Int32Array(gh * gw).fill(-1);
+      const regions = [];
+      let cur = 0;
+      const dirs = [[1,0],[-1,0],[0,1],[0,-1]];
+      for (let i = 0; i < gh; i++) for (let j = 0; j < gw; j++) {
+        const idx = i * gw + j;
+        if (!mask[idx] || labels[idx] >= 0) continue;
+        const stack = [[i, j]];
+        labels[idx] = cur;
+        let minI = i, maxI = i, minJ = j, maxJ = j, count = 0, maxScore = 0;
+        while (stack.length) {
+          const [ci, cj] = stack.pop();
+          const cidx = ci * gw + cj;
+          count++; maxScore = Math.max(maxScore, patchGrid[cidx]);
+          minI = Math.min(minI, ci); maxI = Math.max(maxI, ci);
+          minJ = Math.min(minJ, cj); maxJ = Math.max(maxJ, cj);
+          for (const [di, dj] of dirs) {
+            const ni = ci + di, nj = cj + dj;
+            if (ni < 0 || ni >= gh || nj < 0 || nj >= gw) continue;
+            const nidx = ni * gw + nj;
+            if (mask[nidx] && labels[nidx] < 0) { labels[nidx] = cur; stack.push([ni, nj]); }
+          }
+        }
+        regions.push({ minI, maxI, minJ, maxJ, count, maxScore });
+        cur++;
+      }
+      return regions;
+    }
+
+    function computeRegions(mask, patchMode) {
+      const [gh, gw] = meta.grid_size;
+      const [imgH, imgW] = meta.image_size;
+      const ph = imgH / gh, pw = imgW / gw;
+      const regions = [];
+      if (patchMode) {
+        for (let i = 0; i < gh; i++) for (let j = 0; j < gw; j++) {
+          const idx = i * gw + j;
+          if (!mask[idx]) continue;
+          regions.push({ x: j * pw, y: i * ph, w: pw, h: ph, maxScore: patchGrid[idx], area: 1 });
+        }
+      } else {
+        for (const r of connectedComponents(mask, gh, gw)) {
+          regions.push({
+            x: r.minJ * pw, y: r.minI * ph,
+            w: (r.maxJ - r.minJ + 1) * pw, h: (r.maxI - r.minI + 1) * ph,
+            maxScore: r.maxScore, area: r.count,
+          });
+        }
+      }
+      regions.sort((a, b) => b.maxScore - a.maxScore);
+      return regions;
+    }
+
+    function drawOverlay(canvas) {
+      const ctx = canvas.getContext("2d");
+      const [gh, gw] = meta.grid_size;
+      const [imgH, imgW] = meta.image_size;
+      const imgEl = $("testImg");
+      const dispW = imgEl.clientWidth || imgW;
+      const dispH = imgEl.clientHeight || imgH;
+      canvas.width = dispW;
+      canvas.height = dispH;
+      ctx.clearRect(0, 0, dispW, dispH);
+      const sx = dispW / imgW, sy = dispH / imgH;
+
+      const { mask, threshold, label: segLabel } = buildDefectMask();
+      const thrForHeat = threshold != null ? threshold : (parseInt($("adaptFloor").value, 10) / 1000);
+
+      if ($("showHeat").checked) {
+        const ph = imgH / gh * sy, pw = imgW / gw * sx;
+        const tMax = Math.max(meta.heat_max, thrForHeat, 0.001);
+        for (let i = 0; i < gh; i++) for (let j = 0; j < gw; j++) {
+          const v = patchGrid[i * gw + j];
+          if (v < thrForHeat * 0.5 && !mask[i * gw + j]) continue;
+          const t = Math.min(1, Math.max(0, (v - thrForHeat * 0.5) / (tMax - thrForHeat * 0.5 + 1e-6)));
+          const [r, g, b] = heatColor(t);
+          ctx.fillStyle = `rgba(${r},${g},${b},${0.15 + t * 0.55})`;
+          ctx.fillRect(j * pw, i * ph, pw, ph);
+        }
+      }
+
+      if ($("showMask") && $("showMask").checked) {
+        const ph = imgH / gh * sy, pw = imgW / gw * sx;
+        ctx.fillStyle = "rgba(34, 197, 94, 0.35)";
+        for (let i = 0; i < gh; i++) for (let j = 0; j < gw; j++) {
+          if (!mask[i * gw + j]) continue;
+          ctx.fillRect(j * pw, i * ph, pw, ph);
+        }
+      }
+
+      if ($("showBoxes").checked) {
+        const regions = computeRegions(mask, $("patchBoxes").checked);
+        ctx.lineWidth = Math.max(1.5, Math.min(dispW, dispH) / 300);
+        ctx.font = `${Math.max(11, ctx.lineWidth * 3.5)}px sans-serif`;
+        regions.forEach((r, k) => {
+          const x = r.x * sx, y = r.y * sy, w = r.w * sx, h = r.h * sy;
+          ctx.strokeStyle = "#ef4444";
+          ctx.strokeRect(x, y, w, h);
+          const lab = `#${k + 1} ${r.maxScore.toFixed(2)}`;
+          const tw = ctx.measureText(lab).width + 8;
+          const th = parseInt(ctx.font, 10) + 4;
+          const ty = Math.max(th, y - 4);
+          ctx.fillStyle = "rgba(0,0,0,0.55)";
+          ctx.fillRect(x, ty - th, tw, th);
+          ctx.fillStyle = "#fde047";
+          ctx.fillText(lab, x + 4, ty - 6);
+        });
+        updateStats(segLabel, regions);
+      } else updateStats(segLabel, []);
+    }
+
+    function updateStats(segLabel, regions) {
+      const orig = meta.original_size ? `${meta.original_size[1]}×${meta.original_size[0]}` : "-";
+      const disp = `${meta.image_size[1]}×${meta.image_size[0]}`;
+      const edge = meta.edge_size || getSelectedEdgeSize();
+      const patch = meta.patch_px_original
+        ? `${meta.patch_px_original[1]}×${meta.patch_px_original[0]} px`
+        : "-";
+      const wlabel = meta.weights_label || meta.weights_id || getSelectedWeightsId();
+      $("stats").innerHTML = `
+        <span>分割 <strong>${segLabel || getSegMode()}</strong></span>
+        <span>权重 <strong>${wlabel}</strong></span>
+        <span>edge <strong>${edge}</strong></span>
+        <span>patch≈ <strong>${patch}</strong></span>
+        <span>score <strong>${meta.anomaly_score.toFixed(3)}</strong></span>
+        <span>heat_max <strong>${meta.heat_max.toFixed(3)}</strong></span>
+        <span>p99 <strong>${meta.heat_p99.toFixed(3)}</strong></span>
+        <span>grid <strong>${meta.grid_size[0]}×${meta.grid_size[1]}</strong></span>
+        <span>框 <strong>${regions.length}</strong></span>
+        <span>展示 <strong>${disp}</strong></span>
+        <span>原图 <strong>${orig}</strong></span>`;
+    }
+
+    function setupThreshold() {
+      const maxSlider = Math.min(1000, Math.ceil(meta.heat_max * 1000) + 50);
+      $("threshold").max = maxSlider;
+      $("threshold").value = Math.round((meta.default_threshold || 0.3) * 1000);
+      $("thrDisplay").textContent = (meta.default_threshold || 0.3).toFixed(3);
+      // Floor default ~ 20% of heat_max
+      if ($("adaptFloor")) {
+        const floorMax = Math.min(500, Math.ceil(meta.heat_max * 1000) + 20);
+        $("adaptFloor").max = floorMax;
+        $("adaptFloor").value = Math.min(floorMax, Math.max(5, Math.round(meta.heat_max * 200)));
+      }
+      syncSegModeUI();
+    }
+
+    function renderPanels() {
+      $("main").innerHTML = `
+        <div class="panel">
+          <div class="panel-head">Gold 金版</div>
+          <div class="canvas-wrap"><img id="goldImg" alt="gold" /></div>
+          <div class="legend">参考模板</div>
+        </div>
+        <div class="panel">
+          <div class="panel-head">Test + defects</div>
+          <div class="canvas-wrap">
+            <img id="testImg" alt="test" />
+            <canvas id="overlay" class="overlay-canvas"></canvas>
+          </div>
+          <div class="legend">固定阈值 / 自适应二值化 / Otsu · 可开「显示二值掩膜」</div>
+        </div>`;
+      $("goldImg").src = goldImg.src;
+      $("testImg").src = testImg.src;
+      const overlay = $("overlay");
+      const redraw = () => {
+        const mode = getSegMode();
+        if (mode === "fixed") {
+          const thr = parseInt($("threshold").value, 10) / 1000;
+          $("thrDisplay").textContent = thr.toFixed(3);
+        }
+        syncSegModeUI();
+        drawOverlay(overlay);
+      };
+      $("testImg").onload = redraw;
+      window.onresize = redraw;
+      $("threshold").oninput = redraw;
+      $("showHeat").onchange = redraw;
+      $("showBoxes").onchange = redraw;
+      $("patchBoxes").onchange = redraw;
+      if ($("showMask")) $("showMask").onchange = redraw;
+      if ($("segMode")) $("segMode").onchange = redraw;
+      if ($("adaptBlock")) $("adaptBlock").oninput = redraw;
+      if ($("adaptC")) $("adaptC").oninput = redraw;
+      if ($("adaptFloor")) $("adaptFloor").oninput = redraw;
+      if ($("testImg").complete) redraw();
+    }
+
+    async function applyMeta(data) {
+      meta = data;
+      patchGrid = meta.patch_map;
+      setupThreshold();
+      goldImg = new Image();
+      testImg = new Image();
+      await Promise.all([
+        new Promise((res, rej) => { goldImg.onload = res; goldImg.onerror = rej; goldImg.src = "data:image/jpeg;base64," + meta.gold_image; }),
+        new Promise((res, rej) => { testImg.onload = res; testImg.onerror = rej; testImg.src = "data:image/jpeg;base64," + meta.test_image; }),
+      ]);
+      renderPanels();
+    }
+
+    async function loadPreset(id) {
+      const edge = getSelectedEdgeSize();
+      const wid = getSelectedWeightsId();
+      $("main").innerHTML = `<div class="loading">推理中 · ${wid} · edge=${edge} … 切换权重首次加载较慢</div>`;
+      const resp = await fetch(
+        `/api/sample/${encodeURIComponent(id)}?edge_size=${edge}&weights_id=${encodeURIComponent(wid)}`
+      );
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || resp.statusText);
+      await applyMeta(data);
+    }
+
+    async function onInferSettingsChange() {
+      updateEdgeHint();
+      updateWeightHint();
+      if (inferBusy) return;
+      if (currentMode === "preset") {
+        const id = $("sampleSelect").value;
+        if (id) await loadPreset(id);
+      } else if (uploadState.gold && uploadState.test) {
+        await runUpload();
+      }
+    }
+
+    const uploadState = { gold: null, test: null };
+    let inferBusy = false;
+
+    function formatSize(bytes) {
+      if (bytes < 1024) return `${bytes} B`;
+      if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+      return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    }
+
+    function isImageFile(file) {
+      if (!file) return false;
+      if (file.type && file.type.startsWith("image/")) return true;
+      return /\.(png|jpe?g|bmp|webp|tif{1,2}|gif)$/i.test(file.name || "");
+    }
+
+    function syncFromInputs() {
+      for (const kind of ["gold", "test"]) {
+        const f = $(`${kind}File`)?.files?.[0];
+        if (f && !uploadState[kind]) setUploadFile(kind, f, { silent: true });
+      }
+    }
+
+    function updateUploadHint() {
+      const g = !!uploadState.gold, t = !!uploadState.test;
+      const hint = $("uploadHint");
+      const btn = $("runBtn");
+      if (!hint || !btn) return;
+      btn.classList.remove("ready", "busy");
+      if (inferBusy) {
+        hint.textContent = "正在推理… 终端应出现 POST /api/infer（首次加载模型可能要几十秒）";
+        btn.textContent = "推理中…";
+        btn.classList.add("busy");
+        btn.disabled = true;
+      } else if (g && t) {
+        hint.textContent = `已就绪：${uploadState.gold.file.name} + ${uploadState.test.file.name} → 点绿色按钮`;
+        btn.textContent = "运行检测";
+        btn.classList.add("ready");
+        btn.disabled = false;
+      } else {
+        hint.textContent = g
+          ? "金版缩略图已有 ✓ · 还差右侧测试图"
+          : t
+            ? "测试图缩略图已有 ✓ · 还差左侧金版"
+            : "注意：下方主区域的图是预设样本结果，不是上传缩略图。请拖到上面两个虚线框里。";
+        btn.textContent = "运行检测";
+        btn.disabled = false;
+      }
+    }
+
+    function setUploadFile(kind, file, opts = {}) {
+      if (!isImageFile(file)) {
+        if (!opts.silent) alert("请拖入图片文件（PNG / JPG / BMP / WEBP 等）");
+        return;
+      }
+      if (uploadState[kind] && uploadState[kind].url) URL.revokeObjectURL(uploadState[kind].url);
+      const url = URL.createObjectURL(file);
+      uploadState[kind] = { file, url };
+      const zone = $(kind + "Drop");
+      const preview = $(kind + "Preview");
+      const meta = $(kind + "Meta");
+      zone.classList.add("filled");
+      preview.style.display = "block";
+      preview.src = url;
+      meta.textContent = file.name + " · " + formatSize(file.size);
+      console.log("[upload]", kind, file.name, file.size, file.type);
+      updateUploadHint();
+      if (!opts.silent && uploadState.gold && uploadState.test) runUpload();
+    }
+
+    function clearUploads() {
+      for (const kind of ["gold", "test"]) {
+        if (uploadState[kind] && uploadState[kind].url) URL.revokeObjectURL(uploadState[kind].url);
+        uploadState[kind] = null;
+        $(kind + "Drop").classList.remove("filled");
+        const preview = $(kind + "Preview");
+        preview.removeAttribute("src");
+        preview.style.display = "";
+        $(kind + "Meta").textContent = "";
+        $(kind + "File").value = "";
+      }
+      inferBusy = false;
+      updateUploadHint();
+    }
+
+    function setupDropZone(kind) {
+      const zone = $(kind + "Drop");
+      const input = $(kind + "File");
+
+      zone.addEventListener("click", (e) => {
+        if (e.target === input) return;
+        input.click();
+      });
+      zone.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); input.click(); }
+      });
+      input.addEventListener("change", () => {
+        if (input.files[0]) setUploadFile(kind, input.files[0]);
+      });
+      input.addEventListener("click", (e) => e.stopPropagation());
+
+      ["dragenter", "dragover"].forEach((evt) => {
+        zone.addEventListener(evt, (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          zone.classList.add("dragover");
+        });
+      });
+      zone.addEventListener("dragleave", (e) => {
+        if (!zone.contains(e.relatedTarget)) zone.classList.remove("dragover");
+      });
+      zone.addEventListener("drop", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        zone.classList.remove("dragover");
+        const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+        if (file) setUploadFile(kind, file);
+      });
+    }
+
+    async function runUpload() {
+      syncFromInputs();
+      const gf = uploadState.gold && uploadState.gold.file;
+      const tf = uploadState.test && uploadState.test.file;
+      if (!gf || !tf) {
+        alert("请先在上面两个虚线框里各放入一张图（要看到框内缩略图）。\n下方主区域的图只是预设样本，不算上传。");
+        return;
+      }
+      if (inferBusy) return;
+      inferBusy = true;
+      updateUploadHint();
+      $("main").innerHTML = '<div class="loading">正在 POST /api/infer … 请看终端是否出现该日志</div>';
+      const fd = new FormData();
+      fd.append("gold", gf, gf.name || "gold.png");
+      fd.append("test", tf, tf.name || "test.png");
+      fd.append("edge_size", String(getSelectedEdgeSize()));
+      fd.append("weights_id", getSelectedWeightsId());
+      console.log("[infer] start", gf.name, tf.name, "edge", getSelectedEdgeSize(), "weights", getSelectedWeightsId());
+      try {
+        const resp = await fetch("/api/infer", { method: "POST", body: fd });
+        console.log("[infer] status", resp.status);
+        let data;
+        try { data = await resp.json(); }
+        catch (err) { throw new Error("服务器返回非 JSON（HTTP " + resp.status + "）"); }
+        if (!resp.ok) throw new Error(data.error || resp.statusText);
+        await applyMeta(data);
+        $("uploadHint").textContent = "检测完成 · 可拖动阈值看框，或清空后换图";
+      } catch (e) {
+        console.error("[infer] fail", e);
+        $("main").innerHTML = '<div class="error">推理失败：' + e.message + '</div>';
+        $("uploadHint").textContent = "推理失败，可再点「运行检测」重试";
+        alert("推理失败：" + e.message);
+      } finally {
+        inferBusy = false;
+        updateUploadHint();
+      }
+    }
+
+    function setMode(mode) {
+      currentMode = mode;
+      document.querySelectorAll(".tab").forEach(t => t.classList.toggle("active", t.dataset.mode === mode));
+      $("presetControls").classList.toggle("visible", mode === "preset");
+      $("uploadControls").classList.toggle("visible", mode === "upload");
+      if (mode === "upload") updateUploadHint();
+    }
+
+    async function init() {
+      document.querySelectorAll(".tab").forEach(t => t.onclick = () => setMode(t.dataset.mode));
+      setupDropZone("gold");
+      setupDropZone("test");
+      $("runBtn").onclick = runUpload;
+      $("clearUploadBtn").onclick = clearUploads;
+      $("edgeSize").onchange = () => { onInferSettingsChange().catch(e => alert(e.message)); };
+      $("weightSelect").onchange = () => { onInferSettingsChange().catch(e => alert(e.message)); };
+      $("refreshWeightsBtn").onclick = () => { refreshWeightOptions(); };
+      if ($("segMode")) $("segMode").onchange = () => {
+        syncSegModeUI();
+        if (meta && $("overlay")) drawOverlay($("overlay"));
+      };
+      syncSegModeUI();
+
+      try {
+        const fallbackOpts = [
+          { value: 672, label: "标准 672", hint: "默认，速度最快" },
+          { value: 896, label: "精细 896", hint: "小目标略好" },
+          { value: 1024, label: "高清 1024", hint: "约 2.3× 算力" },
+          { value: 1344, label: "超清 1344", hint: "小缺陷推荐" },
+          { value: 1680, label: "极清 1680", hint: "约 6× 算力" },
+          { value: 2016, label: "2000+ · 2016", hint: "最高常用档" },
+          { value: 2240, label: "极限 2240", hint: "最细、最慢" },
+        ];
+        const fallbackWeights = [
+          { id: "dinov3_vits16_pretrain_lvd1689m-08c60483", label: "原版 ViT-S/16", hint: "默认", model: "dinov3-vits16", available: true },
+          { id: "dinov3_vits16plus_pretrain_lvd1689m-4057cbaa", label: "原版 ViT-S/16+", hint: "plus", model: "dinov3-vits16plus", available: true },
+          { id: "dinov3_vitb16_pretrain_lvd1689m-73cec8be", label: "原版 ViT-B/16", hint: "base", model: "dinov3-vitb16", available: true },
+          { id: "dinov3_vits16_pcba_lora_merged", label: "PCBA LoRA · ViT-S/16", hint: "微调", model: "dinov3-vits16", available: true },
+        ];
+        try {
+          const cfgResp = await fetch("/api/config");
+          if (cfgResp.ok) {
+            const cfg = await cfgResp.json();
+            populateEdgeSizeOptions(cfg.edge_size_options || fallbackOpts, cfg.default_edge_size || 672);
+            populateWeightOptions(cfg.weight_options || fallbackWeights, cfg.default_weights_id || fallbackWeights[0].id);
+          } else {
+            populateEdgeSizeOptions(fallbackOpts, 672);
+            populateWeightOptions(fallbackWeights, fallbackWeights[0].id);
+            console.warn("[config] /api/config HTTP", cfgResp.status, "— 请重启 run_demo.py");
+          }
+        } catch (cfgErr) {
+          populateEdgeSizeOptions(fallbackOpts, 672);
+          populateWeightOptions(fallbackWeights, fallbackWeights[0].id);
+          console.warn("[config] fallback", cfgErr);
+        }
+
+        const idx = await fetch("/api/samples").then(r => r.json());
+        const sel = $("sampleSelect");
+        sel.innerHTML = '<option value="">— 选择 —</option>';
+        (idx.samples || []).forEach(s => {
+          const opt = document.createElement("option");
+          opt.value = s.id;
+          opt.textContent = `${s.id.slice(0, 28)}… score=${s.anomaly_score.toFixed(3)}`;
+          sel.appendChild(opt);
+        });
+        sel.onchange = () => { if (sel.value) loadPreset(sel.value); };
+        if (idx.samples && idx.samples.length) {
+          sel.value = idx.samples[0].id;
+          await loadPreset(idx.samples[0].id);
+        }
+      } catch (e) {
+        $("main").innerHTML = `<div class="error">${e.message}</div>`;
+      }
+    }
+    init();
+  </script>
+</body>
+</html>
