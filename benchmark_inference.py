@@ -194,7 +194,7 @@ def main() -> None:
             sync_device(args.device)
             t_start = time.perf_counter()
 
-            score, patch_map, grid_size, image_scored = score_image(
+            score, patch_map, grid_size, image_scored, _score_meta = score_image(
                 image_test,
                 image_refs,
                 model,

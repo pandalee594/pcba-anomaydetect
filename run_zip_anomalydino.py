@@ -4,11 +4,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import shutil
 import sys
 import tempfile
+import time
 import zipfile
+from collections import OrderedDict
 from pathlib import Path
 
 import cv2
@@ -193,6 +196,440 @@ def extract_ref_features(image_ref: np.ndarray, model):
     return features_ref, grid_size
 
 
+# Score-head mapping over raw cosine distance d = 1 - cos.
+# fixed (default): s = clip(d / d_hi, 0, 1); d_hi from gold self-calibration when enabled.
+DEFAULT_SCORE_MODE = "fixed"
+DEFAULT_SCORE_D_HI = 0.2  # fallback when calibration unavailable
+DEFAULT_SCORE_D_LO = 0.0
+DEFAULT_SCORE_CALIBRATE = True
+DEFAULT_CALIB_PERCENTILE = 99.0
+DEFAULT_CALIB_D_HI_MIN = 0.05
+DEFAULT_CALIB_D_HI_MAX = 0.5
+# relative (experimental): image-wise MAD z → linear soft map
+DEFAULT_SCORE_Z_CAP = 6.0
+DEFAULT_SCORE_Z0 = 0.0
+DEFAULT_SCORE_TAU = DEFAULT_SCORE_Z_CAP
+DEFAULT_SCORE_TRIM_TOP_PCT = 1.0
+DEFAULT_SCORE_MIN_SCALE = 0.01
+DEFAULT_THRESHOLD_FIXED = 0.5
+DEFAULT_THRESHOLD_RELATIVE = 0.5
+DEFAULT_THRESHOLD_RAW = 0.4
+
+
+def _inference_shift_to_orig_px(image: np.ndarray, shift_infer_px: int, edge_size: int) -> int:
+    """Map a small shift at inference resolution back to original-image pixels."""
+    short = max(1, min(int(image.shape[0]), int(image.shape[1])))
+    edge = max(1, int(edge_size))
+    return max(1, int(round(abs(shift_infer_px) * short / edge)))
+
+
+def _shift_rgb(image: np.ndarray, dy: int, dx: int) -> np.ndarray:
+    if dy == 0 and dx == 0:
+        return image
+    h, w = image.shape[:2]
+    m = np.float32([[1, 0, dx], [0, 1, dy]])
+    return cv2.warpAffine(
+        image,
+        m,
+        (w, h),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+
+
+def _brightness_contrast_rgb(
+    image: np.ndarray,
+    brightness: float = 1.0,
+    contrast: float = 1.0,
+) -> np.ndarray:
+    x = image.astype(np.float32)
+    mean = x.mean(axis=(0, 1), keepdims=True)
+    x = (x - mean) * float(contrast) + mean
+    x = x * float(brightness)
+    return np.clip(x, 0, 255).astype(np.uint8)
+
+
+def build_gold_calibration_augs(
+    image_gold: np.ndarray,
+    *,
+    edge_size: int = 672,
+) -> list[np.ndarray]:
+    """Compact spatial + photometric augs for normal-distance estimation."""
+    def sx(infer_px: int) -> int:
+        return _inference_shift_to_orig_px(image_gold, infer_px, edge_size)
+
+    s2, s8, s16 = sx(2), sx(8), sx(16)
+    specs: list[tuple[int, int, float, float]] = [
+        (0, s2, 1.0, 1.0),
+        (s2, 0, 1.0, 1.0),
+        (0, s8, 1.0, 1.0),
+        (s8, 0, 1.0, 1.0),
+        (0, s16, 1.0, 1.0),
+        (s16, 0, 1.0, 1.0),
+        (0, 0, 0.88, 1.0),
+        (0, 0, 1.12, 1.0),
+        (0, 0, 1.0, 0.88),
+        (0, 0, 1.0, 1.12),
+        (s8, s8, 0.95, 1.05),
+    ]
+    augs: list[np.ndarray] = []
+    for dy, dx, bri, con in specs:
+        img = _shift_rgb(image_gold, dy, dx)
+        if bri != 1.0 or con != 1.0:
+            img = _brightness_contrast_rgb(img, brightness=bri, contrast=con)
+        augs.append(img)
+    return augs
+
+
+_CALIB_CACHE_MAX = 32
+_calib_cache: OrderedDict[str, tuple[float, float, dict]] = OrderedDict()
+
+
+def _calib_cache_key(
+    image_refs: list[np.ndarray],
+    *,
+    edge_size: int,
+    local_radius: int,
+    n_last_layers: int,
+    fallback_d_hi: float,
+    fallback_d_lo: float,
+) -> str:
+    h = hashlib.sha1()
+    h.update(f"e{int(edge_size)}|r{int(local_radius)}|L{int(n_last_layers)}|".encode())
+    h.update(f"hi{float(fallback_d_hi):.6f}|lo{float(fallback_d_lo):.6f}|".encode())
+    for img in image_refs:
+        arr = np.ascontiguousarray(img)
+        h.update(str(arr.shape).encode())
+        h.update(arr.tobytes())
+    return h.hexdigest()
+
+
+def summarize_normal_distances(
+    distances: np.ndarray,
+    *,
+    percentile: float = DEFAULT_CALIB_PERCENTILE,
+    d_hi_min: float = DEFAULT_CALIB_D_HI_MIN,
+    d_hi_max: float = DEFAULT_CALIB_D_HI_MAX,
+    fallback_d_hi: float = DEFAULT_SCORE_D_HI,
+    fallback_d_lo: float = DEFAULT_SCORE_D_LO,
+    margin: float = 1.5,
+) -> tuple[float, float, dict]:
+    """Map a pool of normal cosine distances → (d_lo, d_hi, stats)."""
+    flat = np.asarray(distances, dtype=np.float64).ravel()
+    flat = flat[np.isfinite(flat)]
+    if flat.size < 16:
+        return float(fallback_d_lo), float(fallback_d_hi), {
+            "score_calibrated": False,
+            "calib_reason": "too_few_samples",
+            "calib_n_distances": int(flat.size),
+            "score_d_lo": float(fallback_d_lo),
+            "score_d_hi": float(fallback_d_hi),
+        }
+
+    raw_hi = float(np.percentile(flat, float(percentile)))
+    # Margin above observed normal extreme so OK variation does not saturate to 1.
+    d_hi = float(np.clip(raw_hi * float(margin), float(d_hi_min), float(d_hi_max)))
+    d_lo = float(fallback_d_lo)
+    if not np.isfinite(d_hi) or d_hi <= d_lo + 1e-4:
+        return d_lo, float(fallback_d_hi), {
+            "score_calibrated": False,
+            "calib_reason": "invalid_percentile",
+            "calib_n_distances": int(flat.size),
+            "calib_d_hi_raw": raw_hi,
+            "score_d_lo": d_lo,
+            "score_d_hi": float(fallback_d_hi),
+        }
+
+    return d_lo, d_hi, {
+        "score_calibrated": True,
+        "calib_reason": "ok",
+        "calib_percentile": float(percentile),
+        "calib_margin": float(margin),
+        "calib_n_distances": int(flat.size),
+        "calib_d_p50": float(np.median(flat)),
+        "calib_d_p95": float(np.percentile(flat, 95)),
+        "calib_d_p99": float(np.percentile(flat, 99)),
+        "calib_d_hi_raw": raw_hi,
+        "calib_d_hi_min": float(d_hi_min),
+        "calib_d_hi_max": float(d_hi_max),
+        "score_d_lo": d_lo,
+        "score_d_hi": d_hi,
+    }
+
+
+def calibrate_distance_range(
+    image_refs: list[np.ndarray],
+    features_refs: list[np.ndarray],
+    grid_size: tuple[int, int],
+    model,
+    local_radius: int,
+    *,
+    fallback_d_hi: float = DEFAULT_SCORE_D_HI,
+    fallback_d_lo: float = DEFAULT_SCORE_D_LO,
+    percentile: float = DEFAULT_CALIB_PERCENTILE,
+    d_hi_min: float = DEFAULT_CALIB_D_HI_MIN,
+    d_hi_max: float = DEFAULT_CALIB_D_HI_MAX,
+    use_cache: bool = True,
+) -> tuple[float, float, dict]:
+    """Estimate normal cosine-distance scale from gold templates.
+
+    - ≥2 golds: pairwise distances with the production ``local_radius``
+    - always: primary gold vs shift/brightness/contrast augs
+      (same-position + production local radius)
+
+    Results are cached per gold pixel content + edge/radius/layers so repeat
+    tests on the same template(s) do not re-run ~10 forward passes.
+    """
+    edge_size = int(getattr(model, "smaller_edge_size", 672))
+    n_layers = int(getattr(model, "n_last_layers", 1))
+    cache_key = None
+    if use_cache and image_refs:
+        cache_key = _calib_cache_key(
+            image_refs,
+            edge_size=edge_size,
+            local_radius=local_radius,
+            n_last_layers=n_layers,
+            fallback_d_hi=fallback_d_hi,
+            fallback_d_lo=fallback_d_lo,
+        )
+        hit = _calib_cache.get(cache_key)
+        if hit is not None:
+            _calib_cache.move_to_end(cache_key)
+            d_lo, d_hi, stats = hit
+            out = dict(stats)
+            out["calib_cache_hit"] = True
+            return d_lo, d_hi, out
+
+    t0 = time.perf_counter()
+    if not image_refs or not features_refs:
+        return float(fallback_d_lo), float(fallback_d_hi), {
+            "score_calibrated": False,
+            "calib_reason": "no_gold",
+            "score_d_lo": float(fallback_d_lo),
+            "score_d_hi": float(fallback_d_hi),
+            "calib_cache_hit": False,
+            "calib_ms": 0.0,
+        }
+
+    chunks: list[np.ndarray] = []
+    n_cross = 0
+    n_aug = 0
+
+    n = len(features_refs)
+    if n >= 2:
+        for i in range(n):
+            for j in range(i + 1, n):
+                d = local_patch_distances(
+                    features_refs[i],
+                    features_refs[j],
+                    grid_size,
+                    local_radius,
+                )
+                chunks.append(np.asarray(d, dtype=np.float32).ravel())
+                n_cross += 1
+
+    primary = image_refs[0]
+    feat0 = features_refs[0]
+    for aug in build_gold_calibration_augs(primary, edge_size=edge_size):
+        try:
+            feat_a, gs = extract_ref_features(aug, model)
+        except Exception:
+            continue
+        if gs != grid_size:
+            continue
+        d0 = local_patch_distances(feat0, feat_a, grid_size, radius=0)
+        chunks.append(np.asarray(d0, dtype=np.float32).ravel())
+        if local_radius > 0:
+            d_loc = local_patch_distances(
+                feat0, feat_a, grid_size, radius=local_radius
+            )
+            chunks.append(np.asarray(d_loc, dtype=np.float32).ravel())
+        n_aug += 1
+
+    if not chunks:
+        return float(fallback_d_lo), float(fallback_d_hi), {
+            "score_calibrated": False,
+            "calib_reason": "no_calib_distances",
+            "calib_n_cross_pairs": n_cross,
+            "calib_n_augs": n_aug,
+            "score_d_lo": float(fallback_d_lo),
+            "score_d_hi": float(fallback_d_hi),
+            "calib_cache_hit": False,
+            "calib_ms": (time.perf_counter() - t0) * 1000.0,
+        }
+
+    pooled = np.concatenate(chunks, axis=0)
+    d_lo, d_hi, stats = summarize_normal_distances(
+        pooled,
+        percentile=percentile,
+        d_hi_min=d_hi_min,
+        d_hi_max=d_hi_max,
+        fallback_d_hi=fallback_d_hi,
+        fallback_d_lo=fallback_d_lo,
+    )
+    stats["calib_n_cross_pairs"] = n_cross
+    stats["calib_n_augs"] = n_aug
+    stats["calib_n_templates"] = n
+    stats["calib_cache_hit"] = False
+    stats["calib_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+
+    if cache_key is not None:
+        # Store a copy without per-call timing flags for reuse
+        stored = {k: v for k, v in stats.items() if k not in ("calib_cache_hit", "calib_ms")}
+        _calib_cache[cache_key] = (d_lo, d_hi, stored)
+        _calib_cache.move_to_end(cache_key)
+        while len(_calib_cache) > _CALIB_CACHE_MAX:
+            _calib_cache.popitem(last=False)
+
+    return d_lo, d_hi, stats
+
+
+def fixed_anomaly_map(
+    distances: np.ndarray,
+    *,
+    d_lo: float = DEFAULT_SCORE_D_LO,
+    d_hi: float = DEFAULT_SCORE_D_HI,
+    eps: float = 1e-6,
+) -> tuple[np.ndarray, dict]:
+    """Fixed-range stretch of cosine distance into ≈[0, 1].
+
+    ``s = clip((d - d_lo) / (d_hi - d_lo), 0, 1)``.
+    With defaults d_lo=0, d_hi=0.2: anything ≥0.2 → 1, below is linearly stretched.
+    """
+    span = max(float(d_hi) - float(d_lo), eps)
+    d = np.asarray(distances, dtype=np.float64)
+    s = np.clip((d - float(d_lo)) / span, 0.0, 1.0).astype(np.float32)
+    stats = {
+        "score_map": "fixed_range",
+        "score_d_lo": float(d_lo),
+        "score_d_hi": float(d_hi),
+    }
+    return s, stats
+
+
+def relative_anomaly_map(
+    distances: np.ndarray,
+    *,
+    z0: float = DEFAULT_SCORE_Z0,
+    tau: float = DEFAULT_SCORE_TAU,
+    trim_top_pct: float = DEFAULT_SCORE_TRIM_TOP_PCT,
+    min_scale: float = DEFAULT_SCORE_MIN_SCALE,
+    eps: float = 1e-6,
+) -> tuple[np.ndarray, np.ndarray, dict]:
+    """Convert raw cosine distances to relative soft scores in ≈[0, 1].
+
+    Background is estimated with median + MAD on bulk patches (optionally
+    dropping the highest ``trim_top_pct`` to reduce defect contamination).
+
+    Soft score uses a linear map::
+
+        z = (d - med) / max(1.4826*mad, min_scale)
+        s = clip((z - z0) / tau, 0, 1)
+
+    Returns ``(score_s, z, stats)`` with the same shape as ``distances``.
+    """
+    flat = np.asarray(distances, dtype=np.float64).ravel()
+    if flat.size == 0:
+        empty = np.asarray(distances, dtype=np.float32)
+        return empty, empty.copy(), {
+            "bg_median": 0.0,
+            "bg_mad": 0.0,
+            "score_z0": float(z0),
+            "score_tau": float(tau),
+            "trim_top_pct": float(trim_top_pct),
+            "min_scale": float(min_scale),
+        }
+
+    if trim_top_pct > 0 and flat.size > 10:
+        keep = flat <= np.percentile(flat, 100.0 - float(trim_top_pct))
+        bulk = flat[keep] if np.any(keep) else flat
+    else:
+        bulk = flat
+
+    med = float(np.median(bulk))
+    mad = float(np.median(np.abs(bulk - med)))
+    scale = max(1.4826 * mad + eps, float(min_scale), eps)
+    z = ((np.asarray(distances, dtype=np.float64) - med) / scale).astype(np.float32)
+    z_cap = max(float(tau), eps)
+    s = np.clip((z.astype(np.float64) - float(z0)) / z_cap, 0.0, 1.0).astype(np.float32)
+    stats = {
+        "bg_median": med,
+        "bg_mad": mad,
+        "score_z0": float(z0),
+        "score_tau": float(tau),
+        "trim_top_pct": float(trim_top_pct),
+        "min_scale": float(min_scale),
+        "bg_scale": float(scale),
+        "score_map": "linear_z",
+    }
+    return s, z, stats
+
+
+def apply_score_mode(
+    raw_map: np.ndarray,
+    *,
+    score_mode: str = DEFAULT_SCORE_MODE,
+    score_z0: float = DEFAULT_SCORE_Z0,
+    score_tau: float = DEFAULT_SCORE_TAU,
+    trim_top_pct: float = DEFAULT_SCORE_TRIM_TOP_PCT,
+    min_scale: float = DEFAULT_SCORE_MIN_SCALE,
+    score_d_lo: float = DEFAULT_SCORE_D_LO,
+    score_d_hi: float = DEFAULT_SCORE_D_HI,
+) -> tuple[np.ndarray, float, dict]:
+    """Pick active patch map + image-level score for fixed / relative / raw."""
+    mode = (score_mode or DEFAULT_SCORE_MODE).strip().lower()
+    raw_flat = np.asarray(raw_map, dtype=np.float32).ravel()
+    raw_score = float(mean_top1p(raw_flat))
+
+    if mode == "raw":
+        meta = {
+            "score_mode": "raw",
+            "raw_anomaly_score": raw_score,
+            "score_map": "raw_cosine",
+            "bg_median": None,
+            "bg_mad": None,
+            "score_z0": None,
+            "score_tau": None,
+            "trim_top_pct": None,
+            "min_scale": None,
+            "bg_scale": None,
+            "score_d_lo": None,
+            "score_d_hi": None,
+        }
+        return np.asarray(raw_map, dtype=np.float32), raw_score, meta
+
+    if mode == "fixed":
+        s, stats = fixed_anomaly_map(raw_map, d_lo=score_d_lo, d_hi=score_d_hi)
+        anomaly_score = float(mean_top1p(s.ravel()))
+        meta = {
+            "score_mode": "fixed",
+            "raw_anomaly_score": raw_score,
+            **stats,
+        }
+        return s, anomaly_score, meta
+
+    if mode == "relative":
+        s, z, stats = relative_anomaly_map(
+            raw_map,
+            z0=score_z0,
+            tau=score_tau,
+            trim_top_pct=trim_top_pct,
+            min_scale=min_scale,
+        )
+        anomaly_score = float(mean_top1p(s.ravel()))
+        meta = {
+            "score_mode": "relative",
+            "raw_anomaly_score": raw_score,
+            "relative_z_top1p": float(mean_top1p(z.ravel())),
+            **stats,
+        }
+        return s, anomaly_score, meta
+
+    raise ValueError(
+        f"Unknown score_mode={score_mode!r}; use 'fixed', 'relative', or 'raw'"
+    )
+
+
 def score_image(
     image_test: np.ndarray,
     image_ref: np.ndarray | list[np.ndarray],
@@ -201,6 +638,13 @@ def score_image(
     features_ref: np.ndarray | None = None,
     ref_grid_size: tuple[int, int] | None = None,
     features_refs: list[np.ndarray] | None = None,
+    score_mode: str = DEFAULT_SCORE_MODE,
+    score_z0: float = DEFAULT_SCORE_Z0,
+    score_tau: float = DEFAULT_SCORE_TAU,
+    trim_top_pct: float = DEFAULT_SCORE_TRIM_TOP_PCT,
+    score_d_lo: float = DEFAULT_SCORE_D_LO,
+    score_d_hi: float = DEFAULT_SCORE_D_HI,
+    score_calibrate: bool = DEFAULT_SCORE_CALIBRATE,
 ):
     """Compare test vs one or more golds; local_radius=1 → 3x3 neighbors per gold.
 
@@ -208,6 +652,15 @@ def score_image(
     local neighborhoods (N templates × (2r+1)^2 candidates).
 
     Pass ``features_refs`` (or single ``features_ref``) to skip gold re-extraction.
+
+    ``score_mode='fixed'`` (default): ``s=clip(d/d_hi,0,1)``. With
+    ``score_calibrate=True``, ``d_hi`` is estimated from gold↔gold / gold augs;
+    ``score_d_hi`` is only the fallback (default 0.2).
+    ``score_mode='relative'``: image MAD z → soft ≈[0,1] (experimental).
+    ``score_mode='raw'``: keep cosine distances (legacy).
+
+    Returns ``(anomaly_score, patch_map, grid_size, image_test, score_meta)``.
+    ``patch_map`` is the active map used for thresholding/display.
     """
     if isinstance(image_ref, (list, tuple)):
         if not image_ref:
@@ -257,9 +710,42 @@ def score_image(
     distances = multi_local_patch_distances(
         features_refs, features_test, grid_size, radius=local_radius
     )
-    patch_map = distances.reshape(grid_size)
-    anomaly_score = float(mean_top1p(distances))
-    return anomaly_score, patch_map, grid_size, image_test
+    raw_map = distances.reshape(grid_size)
+
+    use_d_lo = float(score_d_lo)
+    use_d_hi = float(score_d_hi)
+    calib_meta: dict = {
+        "score_calibrated": False,
+        "calib_reason": "disabled",
+    }
+    mode = (score_mode or DEFAULT_SCORE_MODE).strip().lower()
+    if mode == "fixed" and score_calibrate:
+        use_d_lo, use_d_hi, calib_meta = calibrate_distance_range(
+            image_refs,
+            features_refs,
+            grid_size,
+            model,
+            local_radius,
+            fallback_d_hi=score_d_hi,
+            fallback_d_lo=score_d_lo,
+        )
+
+    patch_map, anomaly_score, score_meta = apply_score_mode(
+        raw_map,
+        score_mode=score_mode,
+        score_z0=score_z0,
+        score_tau=score_tau,
+        trim_top_pct=trim_top_pct,
+        score_d_lo=use_d_lo,
+        score_d_hi=use_d_hi,
+    )
+    score_meta["raw_heat_max"] = float(raw_map.max())
+    score_meta["raw_heat_p99"] = float(np.percentile(raw_map, 99))
+    score_meta.update(calib_meta)
+    # Prefer calibrated endpoints in meta even if apply_score_mode also wrote them
+    score_meta["score_d_lo"] = use_d_lo
+    score_meta["score_d_hi"] = use_d_hi
+    return anomaly_score, patch_map, grid_size, image_test, score_meta
 
 
 def upsample_heat_map(patch_map: np.ndarray, image_shape: tuple[int, int, int]) -> np.ndarray:
@@ -560,10 +1046,57 @@ def main():
         help="Use last N ViT blocks as features (1=top only; 4=mid-high concat experiment)",
     )
     parser.add_argument(
+        "--score-mode",
+        choices=["fixed", "relative", "raw"],
+        default=DEFAULT_SCORE_MODE,
+        help=(
+            "fixed=clip(d/d_hi)≈[0,1] (default d_hi=0.2); "
+            "relative=MAD z map; raw=cosine distance"
+        ),
+    )
+    parser.add_argument(
+        "--score-d-hi",
+        type=float,
+        default=DEFAULT_SCORE_D_HI,
+        help=(
+            f"Fixed-mode fallback d_hi when calibration off/fails "
+            f"(default: {DEFAULT_SCORE_D_HI})"
+        ),
+    )
+    parser.add_argument(
+        "--score-d-lo",
+        type=float,
+        default=DEFAULT_SCORE_D_LO,
+        help=f"Fixed-mode cosine distance mapped to 0.0 (default: {DEFAULT_SCORE_D_LO})",
+    )
+    parser.add_argument(
+        "--score-calibrate",
+        action=argparse.BooleanOptionalAction,
+        default=DEFAULT_SCORE_CALIBRATE,
+        help="Auto-estimate d_hi from gold cross-match + small augs (default: on)",
+    )
+    parser.add_argument(
+        "--score-z0",
+        type=float,
+        default=DEFAULT_SCORE_Z0,
+        help=f"Relative-mode z offset (default: {DEFAULT_SCORE_Z0})",
+    )
+    parser.add_argument(
+        "--score-tau",
+        type=float,
+        default=DEFAULT_SCORE_TAU,
+        help=f"Relative-mode z span to soft=1 (default: {DEFAULT_SCORE_TAU})",
+    )
+    parser.add_argument(
         "--threshold",
         type=float,
-        default=0.4,
-        help="Distance threshold: below = normal (0), above = defect (default: 0.4)",
+        default=None,
+        help=(
+            "Defect threshold on active score map "
+            f"(default: {DEFAULT_THRESHOLD_FIXED} for fixed, "
+            f"{DEFAULT_THRESHOLD_RELATIVE} for relative, "
+            f"{DEFAULT_THRESHOLD_RAW} for raw)"
+        ),
     )
     parser.add_argument(
         "--min-area",
@@ -594,6 +1127,13 @@ def main():
         help="Keep extracted zip contents (for debugging)",
     )
     args = parser.parse_args()
+    if args.threshold is None:
+        if args.score_mode == "fixed":
+            args.threshold = DEFAULT_THRESHOLD_FIXED
+        elif args.score_mode == "relative":
+            args.threshold = DEFAULT_THRESHOLD_RELATIVE
+        else:
+            args.threshold = DEFAULT_THRESHOLD_RAW
 
     zip_path = args.zip_path.resolve()
     if not zip_path.is_file():
@@ -623,11 +1163,17 @@ def main():
             weights=args.weights,
             n_last_layers=args.feature_layers,
         )
-        score, patch_map, grid_size, image_scored = score_image(
+        score, patch_map, grid_size, image_scored, score_meta = score_image(
             image_test,
             image_refs,
             model,
             local_radius=args.local_radius,
+            score_mode=args.score_mode,
+            score_z0=args.score_z0,
+            score_tau=args.score_tau,
+            score_d_lo=args.score_d_lo,
+            score_d_hi=args.score_d_hi,
+            score_calibrate=args.score_calibrate,
         )
 
         result_img_path = out_dir / "result.png"
@@ -696,6 +1242,7 @@ def main():
             "grid_size": list(grid_size),
             "local_radius": args.local_radius,
             "match_mode": "local" if args.local_radius > 0 else "same_position",
+            **score_meta,
             "outputs": {
                 "result_image": str(result_img_path),
                 "mask_png": str(mask_path),
@@ -704,7 +1251,20 @@ def main():
         }
         meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
 
-        print(f"\nAnomaly score: {score:.4f}")
+        print(f"\nAnomaly score: {score:.4f}  (mode={args.score_mode})")
+        if score_meta.get("raw_anomaly_score") is not None and args.score_mode != "raw":
+            print(f"Raw cosine top1p: {score_meta['raw_anomaly_score']:.4f}")
+            if args.score_mode == "fixed":
+                print(
+                    f"Fixed map d_hi={score_meta.get('score_d_hi'):.4f} "
+                    f"(calibrated={score_meta.get('score_calibrated')}, "
+                    f"reason={score_meta.get('calib_reason')})"
+                )
+            if score_meta.get("bg_median") is not None:
+                print(
+                    f"BG median/MAD: {score_meta.get('bg_median'):.5f} / "
+                    f"{score_meta.get('bg_mad'):.5f}"
+                )
         if args.local_radius > 0:
             win = 2 * args.local_radius + 1
             print(f"Mode: local patch compare, radius={args.local_radius} ({win}x{win} gold neighbors)")

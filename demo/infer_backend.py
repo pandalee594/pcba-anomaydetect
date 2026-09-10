@@ -19,6 +19,15 @@ ANOMALY_DINO = ROOT / "AnomalyDINO"
 sys.path.insert(0, str(ANOMALY_DINO))
 
 from run_zip_anomalydino import (  # noqa: E402
+    DEFAULT_SCORE_CALIBRATE,
+    DEFAULT_SCORE_D_HI,
+    DEFAULT_SCORE_D_LO,
+    DEFAULT_SCORE_MODE,
+    DEFAULT_SCORE_TAU,
+    DEFAULT_SCORE_Z0,
+    DEFAULT_THRESHOLD_FIXED,
+    DEFAULT_THRESHOLD_RAW,
+    DEFAULT_THRESHOLD_RELATIVE,
     extract_ref_features,
     extract_zip,
     find_zip_images,
@@ -64,6 +73,42 @@ FEATURE_LAYER_OPTIONS = [
     {"value": 2, "label": "末 2 层", "hint": "顶层 + 稍浅一层"},
     {"value": 4, "label": "末 4 层拼接", "hint": "实验 · 中高+顶层融合"},
 ]
+
+SCORE_MODE_OPTIONS = [
+    {
+        "value": "fixed",
+        "label": "固定 · 金板标定 d_hi",
+        "hint": "金↔金/小扰动估 d_hi，再 clip(d/d_hi)；失败回退 0.2",
+        "default_threshold": DEFAULT_THRESHOLD_FIXED,
+    },
+    {
+        "value": "raw",
+        "label": "原始 cosine 距离",
+        "hint": "旧行为；默认 thr≈0.3–0.4",
+        "default_threshold": 0.3,
+    },
+    {
+        "value": "relative",
+        "label": "相对分 · MAD→0–1",
+        "hint": "实验 · 图内归一化，良品易误报",
+        "default_threshold": DEFAULT_THRESHOLD_RELATIVE,
+    },
+]
+
+
+def normalize_score_mode(mode: str | None) -> str:
+    m = (mode or DEFAULT_SCORE_MODE).strip().lower()
+    allowed = {o["value"] for o in SCORE_MODE_OPTIONS}
+    return m if m in allowed else DEFAULT_SCORE_MODE
+
+
+def default_threshold_for_mode(score_mode: str) -> float:
+    mode = normalize_score_mode(score_mode)
+    for o in SCORE_MODE_OPTIONS:
+        if o["value"] == mode:
+            return float(o["default_threshold"])
+    return DEFAULT_THRESHOLD_RELATIVE
+
 
 _model_cache: dict[tuple[str, int, str, int], object] = {}
 
@@ -314,6 +359,7 @@ def build_result_dict(
     feature_layers: int = DEFAULT_FEATURE_LAYERS,
     timing: dict | None = None,
     num_templates: int = 1,
+    score_meta: dict | None = None,
 ) -> dict:
     gold_web = resize_for_web(image_gold, max_display_edge)
     test_web = resize_for_web(image_scored, max_display_edge)
@@ -326,6 +372,12 @@ def build_result_dict(
     flabel = next(
         (o["label"] for o in FEATURE_LAYER_OPTIONS if o["value"] == int(feature_layers)),
         f"末 {feature_layers} 层",
+    )
+    sm = score_meta or {}
+    score_mode = normalize_score_mode(sm.get("score_mode", DEFAULT_SCORE_MODE))
+    smode_label = next(
+        (o["label"] for o in SCORE_MODE_OPTIONS if o["value"] == score_mode),
+        score_mode,
     )
 
     result = {
@@ -347,9 +399,38 @@ def build_result_dict(
         "local_radius": int(local_radius),
         "patch_map": patch_map.astype(np.float32).reshape(-1).tolist(),
         "default_threshold": float(default_threshold),
+        "score_mode": score_mode,
+        "score_mode_label": smode_label,
         "gold_image": encode_jpeg_b64(gold_web),
         "test_image": encode_jpeg_b64(test_web),
     }
+    for key in (
+        "raw_anomaly_score",
+        "bg_median",
+        "bg_mad",
+        "bg_scale",
+        "score_z0",
+        "score_tau",
+        "trim_top_pct",
+        "min_scale",
+        "score_d_lo",
+        "score_d_hi",
+        "score_map",
+        "score_calibrated",
+        "calib_reason",
+        "calib_d_p50",
+        "calib_d_p99",
+        "calib_d_hi_raw",
+        "calib_n_augs",
+        "calib_n_cross_pairs",
+        "calib_cache_hit",
+        "calib_ms",
+        "relative_z_top1p",
+        "raw_heat_max",
+        "raw_heat_p99",
+    ):
+        if key in sm and sm[key] is not None:
+            result[key] = sm[key]
     if timing:
         result["timing"] = timing
         result["inference_ms"] = float(timing.get("total_ms", 0.0))
@@ -365,12 +446,18 @@ def run_pair_inference(
     edge_size: int = DEFAULT_EDGE_SIZE,
     local_radius: int = 1,
     max_display_edge: int = DEFAULT_MAX_EDGE,
-    default_threshold: float = 0.3,
+    default_threshold: float | None = None,
     source_label: str = "custom",
     weights_id: str = DEFAULT_WEIGHTS_ID,
     feature_layers: int = DEFAULT_FEATURE_LAYERS,
     gold_cache_key: str | None = None,
     gold_cache_keys: list[str] | None = None,
+    score_mode: str = DEFAULT_SCORE_MODE,
+    score_z0: float = DEFAULT_SCORE_Z0,
+    score_tau: float = DEFAULT_SCORE_TAU,
+    score_d_lo: float = DEFAULT_SCORE_D_LO,
+    score_d_hi: float = DEFAULT_SCORE_D_HI,
+    score_calibrate: bool = DEFAULT_SCORE_CALIBRATE,
 ) -> dict:
     """Score test vs one or more golds (patch-wise min over templates × local nbhd).
 
@@ -379,6 +466,9 @@ def run_pair_inference(
     t_all = time.perf_counter()
     edge_size = normalize_edge_size(edge_size)
     feature_layers = normalize_feature_layers(feature_layers)
+    score_mode = normalize_score_mode(score_mode)
+    if default_threshold is None:
+        default_threshold = default_threshold_for_mode(score_mode)
     wid, _path, model_name = resolve_weights(weights_id)
     model = get_model(device, edge_size, wid, feature_layers=feature_layers)
 
@@ -469,13 +559,19 @@ def run_pair_inference(
     num_templates = len(features_refs)
 
     t_score = time.perf_counter()
-    score, patch_map, grid_size, image_scored = score_image(
+    score, patch_map, grid_size, image_scored, score_meta = score_image(
         image_test,
         primary_gold,
         model,
         local_radius=local_radius,
         features_refs=features_refs,
         ref_grid_size=grid_size,
+        score_mode=score_mode,
+        score_z0=score_z0,
+        score_tau=score_tau,
+        score_d_lo=score_d_lo,
+        score_d_hi=score_d_hi,
+        score_calibrate=score_calibrate,
     )
     score_ms = (time.perf_counter() - t_score) * 1000.0
     total_ms = (time.perf_counter() - t_all) * 1000.0
@@ -484,6 +580,8 @@ def run_pair_inference(
         "total_ms": round(total_ms, 1),
         "gold_feat_ms": round(gold_ms, 1),
         "test_and_match_ms": round(score_ms, 1),
+        "calib_ms": float(score_meta.get("calib_ms", 0.0) or 0.0),
+        "calib_cache_hit": bool(score_meta.get("calib_cache_hit", False)),
         "gold_cache_hit": cache_hit,
         "num_templates": num_templates,
         "gold_cache_hits": hits,
@@ -504,6 +602,7 @@ def run_pair_inference(
         feature_layers=feature_layers,
         timing=timing,
         num_templates=num_templates,
+        score_meta=score_meta,
     )
     result["model"] = model_name
     result["gold_cache_key"] = ",".join(cache_keys)
@@ -511,10 +610,13 @@ def run_pair_inference(
     hit_tag = "HIT" if cache_hit else ("PARTIAL" if hits else "MISS")
     print(
         f"[infer] {source_label} edge={edge_size} layers={feature_layers} "
-        f"templates={num_templates} gold_cache={hit_tag} "
+        f"score={score_mode} templates={num_templates} gold_cache={hit_tag} "
+        f"d_hi={result.get('score_d_hi')} calib={result.get('score_calibrated')}"
+        f"{'/HIT' if timing.get('calib_cache_hit') else ''} "
         f"total={timing['total_ms']:.1f}ms "
         f"(gold={timing['gold_feat_ms']:.1f}ms, "
-        f"test+match={timing['test_and_match_ms']:.1f}ms)"
+        f"test+match={timing['test_and_match_ms']:.1f}ms, "
+        f"calib={timing['calib_ms']:.1f}ms)"
     )
     return result
 
@@ -526,10 +628,16 @@ def run_zip_inference(
     edge_size: int = DEFAULT_EDGE_SIZE,
     local_radius: int = 1,
     max_display_edge: int = DEFAULT_MAX_EDGE,
-    default_threshold: float = 0.3,
+    default_threshold: float | None = None,
     source_label: str | None = None,
     weights_id: str = DEFAULT_WEIGHTS_ID,
     feature_layers: int = DEFAULT_FEATURE_LAYERS,
+    score_mode: str = DEFAULT_SCORE_MODE,
+    score_z0: float = DEFAULT_SCORE_Z0,
+    score_tau: float = DEFAULT_SCORE_TAU,
+    score_d_lo: float = DEFAULT_SCORE_D_LO,
+    score_d_hi: float = DEFAULT_SCORE_D_HI,
+    score_calibrate: bool = DEFAULT_SCORE_CALIBRATE,
 ) -> dict:
     edge_size = normalize_edge_size(edge_size)
     image_golds, image_test, gold_names, test_name = _load_zip_pair(zip_path)
@@ -544,6 +652,12 @@ def run_zip_inference(
         source_label=source_label or zip_path.stem,
         weights_id=weights_id,
         feature_layers=feature_layers,
+        score_mode=score_mode,
+        score_z0=score_z0,
+        score_tau=score_tau,
+        score_d_lo=score_d_lo,
+        score_d_hi=score_d_hi,
+        score_calibrate=score_calibrate,
     )
     result["zip_path"] = str(zip_path.resolve())
     result["gold_file"] = gold_names[0]
@@ -604,6 +718,13 @@ def load_preset_meta(
     edge_size: int | None = None,
     weights_id: str = DEFAULT_WEIGHTS_ID,
     feature_layers: int = DEFAULT_FEATURE_LAYERS,
+    score_mode: str = DEFAULT_SCORE_MODE,
+    score_z0: float = DEFAULT_SCORE_Z0,
+    score_tau: float = DEFAULT_SCORE_TAU,
+    score_d_lo: float = DEFAULT_SCORE_D_LO,
+    score_d_hi: float = DEFAULT_SCORE_D_HI,
+    score_calibrate: bool = DEFAULT_SCORE_CALIBRATE,
+    default_threshold: float | None = None,
 ) -> dict:
     """Always run live inference so the UI can show timing (gold features may cache)."""
     meta_path = sample_dir / "meta.json"
@@ -613,6 +734,9 @@ def load_preset_meta(
     )
     wid, _path, _model = resolve_weights(weights_id)
     feature_layers = normalize_feature_layers(feature_layers)
+    score_mode = normalize_score_mode(score_mode)
+    if default_threshold is None:
+        default_threshold = default_threshold_for_mode(score_mode)
 
     zip_path = Path(disk_meta.get("zip_path", ""))
     if not zip_path.is_file():
@@ -622,10 +746,16 @@ def load_preset_meta(
         zip_path,
         edge_size=requested_edge,
         max_display_edge=max_display_edge,
-        default_threshold=float(disk_meta.get("default_threshold", 0.3)),
+        default_threshold=default_threshold,
         source_label=disk_meta.get("id", sample_dir.name),
         weights_id=wid,
         feature_layers=feature_layers,
+        score_mode=score_mode,
+        score_z0=score_z0,
+        score_tau=score_tau,
+        score_d_lo=score_d_lo,
+        score_d_hi=score_d_hi,
+        score_calibrate=score_calibrate,
     )
 
     # Prefer exported web jpgs when present (stable preview); keep live patch_map + timing.

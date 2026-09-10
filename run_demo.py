@@ -18,11 +18,17 @@ from infer_backend import (  # noqa: E402
     DEFAULT_EDGE_SIZE,
     DEFAULT_FEATURE_LAYERS,
     DEFAULT_MAX_EDGE,
+    DEFAULT_SCORE_MODE,
+    DEFAULT_SCORE_TAU,
+    DEFAULT_SCORE_Z0,
     DEFAULT_WEIGHTS_ID,
     EDGE_SIZE_OPTIONS,
     FEATURE_LAYER_OPTIONS,
+    SCORE_MODE_OPTIONS,
+    default_threshold_for_mode,
     list_weight_options,
     load_preset_meta,
+    normalize_score_mode,
     read_upload_image,
     run_pair_inference,
 )
@@ -71,6 +77,10 @@ def api_config():
             "edge_size_options": EDGE_SIZE_OPTIONS,
             "default_feature_layers": DEFAULT_FEATURE_LAYERS,
             "feature_layer_options": FEATURE_LAYER_OPTIONS,
+            "default_score_mode": DEFAULT_SCORE_MODE,
+            "score_mode_options": SCORE_MODE_OPTIONS,
+            "default_score_z0": DEFAULT_SCORE_Z0,
+            "default_score_tau": DEFAULT_SCORE_TAU,
             "default_max_display_edge": DEFAULT_MAX_EDGE,
             "default_weights_id": DEFAULT_WEIGHTS_ID,
             "weight_options": list_weight_options(),
@@ -98,6 +108,11 @@ def api_sample(sample_id: str):
     edge_size = int(request.args.get("edge_size", DEFAULT_EDGE_SIZE))
     weights_id = request.args.get("weights_id", DEFAULT_WEIGHTS_ID)
     feature_layers = int(request.args.get("feature_layers", DEFAULT_FEATURE_LAYERS))
+    score_mode = normalize_score_mode(request.args.get("score_mode", DEFAULT_SCORE_MODE))
+    score_z0 = float(request.args.get("score_z0", DEFAULT_SCORE_Z0))
+    score_tau = float(request.args.get("score_tau", DEFAULT_SCORE_TAU))
+    thr_raw = request.args.get("default_threshold")
+    default_threshold = float(thr_raw) if thr_raw is not None else None
     try:
         return jsonify(
             load_preset_meta(
@@ -106,6 +121,10 @@ def api_sample(sample_id: str):
                 edge_size,
                 weights_id=weights_id,
                 feature_layers=feature_layers,
+                score_mode=score_mode,
+                score_z0=score_z0,
+                score_tau=score_tau,
+                default_threshold=default_threshold,
             )
         )
     except Exception as exc:
@@ -140,7 +159,14 @@ def api_infer():
     weights_id = request.form.get("weights_id", DEFAULT_WEIGHTS_ID)
     feature_layers = int(request.form.get("feature_layers", DEFAULT_FEATURE_LAYERS))
     local_radius = int(request.form.get("local_radius", 1))
-    threshold = float(request.form.get("default_threshold", 0.3))
+    score_mode = normalize_score_mode(request.form.get("score_mode", DEFAULT_SCORE_MODE))
+    score_z0 = float(request.form.get("score_z0", DEFAULT_SCORE_Z0))
+    score_tau = float(request.form.get("score_tau", DEFAULT_SCORE_TAU))
+    thr_raw = request.form.get("default_threshold")
+    if thr_raw is not None and str(thr_raw).strip() != "":
+        threshold = float(thr_raw)
+    else:
+        threshold = default_threshold_for_mode(score_mode)
 
     try:
         result = run_pair_inference(
@@ -154,6 +180,9 @@ def api_infer():
             weights_id=weights_id,
             feature_layers=feature_layers,
             gold_cache_keys=None if golds else gold_cache_keys,
+            score_mode=score_mode,
+            score_z0=score_z0,
+            score_tau=score_tau,
         )
     except KeyError as exc:
         return jsonify({"error": str(exc)}), 409

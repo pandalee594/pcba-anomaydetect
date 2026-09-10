@@ -168,6 +168,11 @@
       <span class="hint" id="featureLayersHint">默认仅顶层 · 末4层=中高+顶拼接，回退选「仅顶层」</span>
     </div>
     <div class="edge-wrap">
+      <label for="scoreMode">分值模式</label>
+      <select id="scoreMode"></select>
+      <span class="hint" id="scoreModeHint">固定：金板标定 d_hi（偏移+光照）后再 clip(d/d_hi)；失败回退 0.2</span>
+    </div>
+    <div class="edge-wrap">
       <label for="segMode">分割模式</label>
       <select id="segMode">
         <option value="fixed">固定阈值</option>
@@ -178,10 +183,10 @@
       <span class="hint" id="segModeHint">固定：全局 threshold；自适应：类似 OpenCV adaptiveThreshold</span>
     </div>
     <div class="slider-wrap" id="fixedThrWrap">
-      <label for="threshold" id="thresholdLabel">阈值 threshold</label>
+      <label for="threshold" id="thresholdLabel">阈值 threshold（0–100）</label>
       <div class="slider-row">
-        <input type="range" id="threshold" min="0" max="1000" value="300" step="1" />
-        <span class="thr-val" id="thrDisplay">0.300</span>
+        <input type="range" id="threshold" min="0" max="100" value="50" step="1" />
+        <span class="thr-val" id="thrDisplay">50</span>
       </div>
     </div>
     <div class="slider-wrap" id="adaptiveWrap" style="display:none;">
@@ -195,10 +200,10 @@
         <input type="range" id="adaptC" min="-100" max="100" value="0" step="1" />
         <span class="thr-val" id="adaptCDisp">0.000</span>
       </div>
-      <label for="adaptFloor" style="margin-top:8px;">绝对底阈值 floor（过滤背景）</label>
+      <label for="adaptFloor" style="margin-top:8px;">绝对底阈值 floor（0–100）</label>
       <div class="slider-row">
-        <input type="range" id="adaptFloor" min="0" max="500" value="20" step="1" />
-        <span class="thr-val" id="adaptFloorDisp">0.020</span>
+        <input type="range" id="adaptFloor" min="0" max="100" value="5" step="1" />
+        <span class="thr-val" id="adaptFloorDisp">5</span>
       </div>
     </div>
     <div class="toggles">
@@ -220,6 +225,7 @@
     let currentMode = "preset";
     let edgeSizeOptions = [];
     let featureLayerOptions = [];
+    let scoreModeOptions = [];
     let weightOptions = [];
 
     function getSelectedEdgeSize() {
@@ -228,6 +234,21 @@
 
     function getSelectedFeatureLayers() {
       return parseInt($("featureLayers").value, 10) || 1;
+    }
+
+    function getSelectedScoreMode() {
+      return ($("scoreMode") && $("scoreMode").value) || "fixed";
+    }
+
+    function thrSliderToScore(elId) {
+      const el = $(elId);
+      if (!el) return 0;
+      return parseInt(el.value, 10) / 100;
+    }
+
+    function formatThrDisplay(score01) {
+      const u = Math.round(Number(score01) * 100);
+      return `${u} · ${Number(score01).toFixed(2)}`;
     }
 
     function getSelectedWeightsId() {
@@ -248,6 +269,16 @@
       $("featureLayersHint").textContent = opt
         ? `${opt.label} · ${opt.hint}`
         : `末 ${val} 层拼接`;
+    }
+
+    function updateScoreModeHint() {
+      const hint = $("scoreModeHint");
+      if (!hint) return;
+      const val = getSelectedScoreMode();
+      const opt = scoreModeOptions.find(o => o.value === val);
+      hint.textContent = opt
+        ? `${opt.label} · ${opt.hint}`
+        : (val === "raw" ? "原始 cosine 距离" : val === "relative" ? "相对分 MAD" : "固定 d/0.2→0–1");
     }
 
     function updateWeightHint() {
@@ -288,6 +319,25 @@
       });
       sel.value = String(defaultVal || 1);
       updateFeatureLayersHint();
+    }
+
+    function populateScoreModeOptions(options, defaultVal) {
+      scoreModeOptions = options || [
+        { value: "fixed", label: "固定 · d/0.2→0–1", hint: "默认", default_threshold: 0.5 },
+        { value: "raw", label: "原始 cosine 距离", hint: "旧行为", default_threshold: 0.3 },
+        { value: "relative", label: "相对分 · MAD→0–1", hint: "实验", default_threshold: 0.5 },
+      ];
+      const sel = $("scoreMode");
+      if (!sel) return;
+      sel.innerHTML = "";
+      scoreModeOptions.forEach(o => {
+        const opt = document.createElement("option");
+        opt.value = o.value;
+        opt.textContent = `${o.label} — ${o.hint}`;
+        sel.appendChild(opt);
+      });
+      sel.value = defaultVal || "fixed";
+      updateScoreModeHint();
     }
 
     function populateWeightOptions(options, defaultId, keepCurrent) {
@@ -367,10 +417,12 @@
         $("threshold").style.opacity = isOtsu ? "0.35" : "1";
       }
       if ($("thresholdLabel")) {
-        $("thresholdLabel").textContent = mode === "otsu" ? "Otsu 阈值（自动）" : "阈值 threshold";
+        $("thresholdLabel").textContent = mode === "otsu"
+          ? "Otsu 阈值（自动）"
+          : "阈值 threshold（0–100）";
       }
       const hints = {
-        fixed: "固定：全局 threshold 切热力图",
+        fixed: "固定：全局 threshold 切 soft 分（滑条恒为 0–100 ↔ soft 0–1）",
         adaptive_mean: "自适应：每个 patch 与局部均值比较（类似 OpenCV MEAN_C）",
         adaptive_gauss: "自适应：局部高斯加权均值（类似 OpenCV GAUSSIAN_C）",
         otsu: "Otsu：按热力直方图自动选全局阈值",
@@ -379,7 +431,7 @@
       if (adaptive) {
         if ($("adaptBlockDisp")) $("adaptBlockDisp").textContent = String(parseInt($("adaptBlock").value, 10));
         if ($("adaptCDisp")) $("adaptCDisp").textContent = (parseInt($("adaptC").value, 10) / 1000).toFixed(3);
-        if ($("adaptFloorDisp")) $("adaptFloorDisp").textContent = (parseInt($("adaptFloor").value, 10) / 1000).toFixed(3);
+        if ($("adaptFloorDisp")) $("adaptFloorDisp").textContent = formatThrDisplay(thrSliderToScore("adaptFloor"));
       }
     }
 
@@ -400,7 +452,7 @@
       const block = Math.max(3, parseInt($("adaptBlock").value, 10) | 1);
       const radius = Math.floor(block / 2);
       const C = parseInt($("adaptC").value, 10) / 1000;
-      const floor = parseInt($("adaptFloor").value, 10) / 1000;
+      const floor = thrSliderToScore("adaptFloor");
       const mask = new Array(gh * gw).fill(false);
       const useGauss = mode === "adaptive_gauss";
       const g1d = useGauss ? gaussianKernel1d(radius, Math.max(0.5, radius / 2)) : null;
@@ -469,12 +521,12 @@
       let thr;
       if (mode === "otsu") {
         thr = otsuThreshold(patchGrid);
-        if ($("thrDisplay")) $("thrDisplay").textContent = thr.toFixed(3);
+        if ($("thrDisplay")) $("thrDisplay").textContent = formatThrDisplay(thr);
       } else {
-        thr = parseInt($("threshold").value, 10) / 1000;
+        thr = thrSliderToScore("threshold");
       }
       const mask = patchGrid.map(v => v >= thr);
-      return { mask, threshold: thr, label: mode === "otsu" ? `otsu=${thr.toFixed(3)}` : `thr=${thr.toFixed(3)}` };
+      return { mask, threshold: thr, label: mode === "otsu" ? `otsu=${thr.toFixed(3)}` : `thr=${Math.round(thr * 100)}` };
     }
 
     function connectedComponents(mask, gh, gw) {
@@ -544,17 +596,18 @@
       const sx = dispW / imgW, sy = dispH / imgH;
 
       const { mask, threshold, label: segLabel } = buildDefectMask();
-      const thrForHeat = threshold != null ? threshold : (parseInt($("adaptFloor").value, 10) / 1000);
+      const thrForHeat = threshold != null ? threshold : thrSliderToScore("adaptFloor");
 
       if ($("showHeat").checked) {
         const ph = imgH / gh * sy, pw = imgW / gw * sx;
-        const tMax = Math.max(meta.heat_max, thrForHeat, 0.001);
+        // Color by absolute soft score in [0,1] (fixed: clip(d/0.2)).
+        // Do NOT re-stretch by heat_max/threshold — that made it look like another normalize.
         for (let i = 0; i < gh; i++) for (let j = 0; j < gw; j++) {
           const v = patchGrid[i * gw + j];
-          if (v < thrForHeat * 0.5 && !mask[i * gw + j]) continue;
-          const t = Math.min(1, Math.max(0, (v - thrForHeat * 0.5) / (tMax - thrForHeat * 0.5 + 1e-6)));
+          if (v < 0.05 && !mask[i * gw + j]) continue;
+          const t = Math.min(1, Math.max(0, v));
           const [r, g, b] = heatColor(t);
-          ctx.fillStyle = `rgba(${r},${g},${b},${0.15 + t * 0.55})`;
+          ctx.fillStyle = `rgba(${r},${g},${b},${0.12 + t * 0.58})`;
           ctx.fillRect(j * pw, i * ph, pw, ph);
         }
       }
@@ -628,6 +681,7 @@
       const flabel = meta.feature_layers_label
         || (meta.feature_layers != null ? `末${meta.feature_layers}层` : null)
         || null;
+      const smode = meta.score_mode_label || meta.score_mode || getSelectedScoreMode();
       const ntmpl = meta.num_templates != null ? meta.num_templates : 1;
       const timeLabel = formatInferTime(meta);
       const badge = $("goldCountBadge");
@@ -636,15 +690,21 @@
       const maskPx = maskArr.reduce((s, v) => s + (v ? 1 : 0), 0);
       const maskPct = maskArr.length ? (100 * maskPx / maskArr.length) : 0;
       const nInst = (regions && regions.length) || 0;
+      const rawBit = (meta.raw_anomaly_score != null && meta.score_mode !== "raw")
+        ? `<span>raw <strong>${Number(meta.raw_anomaly_score).toFixed(3)}</strong></span>`
+        : "";
       $("stats").innerHTML = `
         <span>输出 <strong>seg mask</strong></span>
         <span>分割 <strong>${segLabel || getSegMode()}</strong></span>
         <span>权重 <strong>${wlabel}</strong></span>
         <span>模板 <strong>${ntmpl}</strong></span>
         ${flabel ? `<span>特征 <strong>${flabel}</strong></span>` : ""}
+        <span>分值 <strong>${smode}</strong></span>
+        ${meta.score_d_hi != null ? `<span>d_hi <strong>${Number(meta.score_d_hi).toFixed(3)}</strong>${meta.score_calibrated ? " · calib" : ""}</span>` : ""}
         <span>edge <strong>${edge}</strong></span>
         <span>patch≈ <strong>${patch}</strong></span>
         <span>score <strong>${meta.anomaly_score.toFixed(3)}</strong></span>
+        ${rawBit}
         <span>mask <strong>${maskPct.toFixed(2)}%</strong></span>
         <span>实例 <strong>${nInst}</strong></span>
         <span>heat_max <strong>${meta.heat_max.toFixed(3)}</strong></span>
@@ -655,15 +715,18 @@
     }
 
     function setupThreshold() {
-      const maxSlider = Math.min(1000, Math.ceil(meta.heat_max * 1000) + 50);
-      $("threshold").max = maxSlider;
-      $("threshold").value = Math.round((meta.default_threshold || 0.3) * 1000);
-      $("thrDisplay").textContent = (meta.default_threshold || 0.3).toFixed(3);
-      // Floor default ~ 20% of heat_max
+      // Soft score ∈ [0,1] → slider always 0–100 (independent of heat_max / score mode).
+      $("threshold").min = 0;
+      $("threshold").max = 100;
+      const def = meta.default_threshold != null ? Number(meta.default_threshold) : 0.5;
+      $("threshold").value = Math.round(Math.min(100, Math.max(0, def * 100)));
+      $("thrDisplay").textContent = formatThrDisplay(def);
       if ($("adaptFloor")) {
-        const floorMax = Math.min(500, Math.ceil(meta.heat_max * 1000) + 20);
-        $("adaptFloor").max = floorMax;
-        $("adaptFloor").value = Math.min(floorMax, Math.max(5, Math.round(meta.heat_max * 200)));
+        $("adaptFloor").min = 0;
+        $("adaptFloor").max = 100;
+        // Mild absolute floor ~5% of soft range
+        $("adaptFloor").value = 5;
+        $("adaptFloorDisp").textContent = formatThrDisplay(0.05);
       }
       syncSegModeUI();
     }
@@ -689,8 +752,7 @@
       const redraw = () => {
         const mode = getSegMode();
         if (mode === "fixed") {
-          const thr = parseInt($("threshold").value, 10) / 1000;
-          $("thrDisplay").textContent = thr.toFixed(3);
+          $("thrDisplay").textContent = formatThrDisplay(thrSliderToScore("threshold"));
         }
         syncSegModeUI();
         drawOverlay(overlay);
@@ -726,9 +788,10 @@
       const edge = getSelectedEdgeSize();
       const wid = getSelectedWeightsId();
       const layers = getSelectedFeatureLayers();
-      $("main").innerHTML = `<div class="loading">推理中 · ${wid} · edge=${edge} · layers=${layers} …</div>`;
+      const smode = getSelectedScoreMode();
+      $("main").innerHTML = `<div class="loading">推理中 · ${wid} · edge=${edge} · layers=${layers} · ${smode} …</div>`;
       const resp = await fetch(
-        `/api/sample/${encodeURIComponent(id)}?edge_size=${edge}&weights_id=${encodeURIComponent(wid)}&feature_layers=${layers}`
+        `/api/sample/${encodeURIComponent(id)}?edge_size=${edge}&weights_id=${encodeURIComponent(wid)}&feature_layers=${layers}&score_mode=${encodeURIComponent(smode)}`
       );
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || resp.statusText);
@@ -739,6 +802,7 @@
       updateEdgeHint();
       updateWeightHint();
       updateFeatureLayersHint();
+      updateScoreModeHint();
       if (inferBusy) return;
       if (currentMode === "preset") {
         const id = $("sampleSelect").value;
@@ -988,6 +1052,7 @@
       const edge = getSelectedEdgeSize();
       const wid = getSelectedWeightsId();
       const layers = getSelectedFeatureLayers();
+      const smode = getSelectedScoreMode();
       const reuseGold = canReuseGoldCache(golds, edge, wid, layers);
       $("main").innerHTML = reuseGold
         ? `<div class="loading">金版特征已缓存（${golds.length} 张）· 只上传/推理测试图 …</div>`
@@ -997,6 +1062,7 @@
       fd.append("edge_size", String(edge));
       fd.append("weights_id", wid);
       fd.append("feature_layers", String(layers));
+      fd.append("score_mode", smode);
       if (reuseGold) {
         for (const k of goldServerCache.keys) fd.append("gold_cache_key", k);
       } else {
@@ -1008,7 +1074,8 @@
         tf.name,
         "edge", edge,
         "weights", wid,
-        "layers", layers
+        "layers", layers,
+        "score", smode
       );
       try {
         const resp = await fetch("/api/infer", { method: "POST", body: fd });
@@ -1073,6 +1140,9 @@
       if ($("featureLayers")) {
         $("featureLayers").onchange = () => { onInferSettingsChange().catch(e => alert(e.message)); };
       }
+      if ($("scoreMode")) {
+        $("scoreMode").onchange = () => { onInferSettingsChange().catch(e => alert(e.message)); };
+      }
       $("refreshWeightsBtn").onclick = () => { refreshWeightOptions(); };
       if ($("segMode")) $("segMode").onchange = () => {
         syncSegModeUI();
@@ -1101,6 +1171,11 @@
           { value: 2, label: "末 2 层", hint: "顶层 + 稍浅一层" },
           { value: 4, label: "末 4 层拼接", hint: "实验 · 中高+顶层融合" },
         ];
+        const fallbackScoreModes = [
+          { value: "fixed", label: "固定 · d/0.2→0–1", hint: "默认 thr≈0.5", default_threshold: 0.5 },
+          { value: "raw", label: "原始 cosine 距离", hint: "旧行为", default_threshold: 0.3 },
+          { value: "relative", label: "相对分 · MAD→0–1", hint: "实验", default_threshold: 0.5 },
+        ];
         try {
           const cfgResp = await fetch("/api/config");
           if (cfgResp.ok) {
@@ -1110,16 +1185,22 @@
               cfg.feature_layer_options || fallbackLayers,
               cfg.default_feature_layers || 1
             );
+            populateScoreModeOptions(
+              cfg.score_mode_options || fallbackScoreModes,
+              cfg.default_score_mode || "fixed"
+            );
             populateWeightOptions(cfg.weight_options || fallbackWeights, cfg.default_weights_id || fallbackWeights[0].id);
           } else {
             populateEdgeSizeOptions(fallbackOpts, 672);
             populateFeatureLayerOptions(fallbackLayers, 1);
+            populateScoreModeOptions(fallbackScoreModes, "fixed");
             populateWeightOptions(fallbackWeights, fallbackWeights[0].id);
             console.warn("[config] /api/config HTTP", cfgResp.status, "— 请重启 run_demo.py");
           }
         } catch (cfgErr) {
           populateEdgeSizeOptions(fallbackOpts, 672);
           populateFeatureLayerOptions(fallbackLayers, 1);
+          populateScoreModeOptions(fallbackScoreModes, "fixed");
           populateWeightOptions(fallbackWeights, fallbackWeights[0].id);
           console.warn("[config] fallback", cfgErr);
         }

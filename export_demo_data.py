@@ -47,6 +47,7 @@ def export_sample(
     model,
     local_radius: int,
     max_edge: int,
+    edge_size: int,
 ) -> dict:
     tmp_root = Path(tempfile.mkdtemp(prefix="demo_export_"))
     try:
@@ -56,7 +57,7 @@ def export_sample(
         image_refs = [load_rgb(p) for p in gold_paths]
         image_test = load_rgb(test_path)
         image_ref = image_refs[0]
-        score, patch_map, grid_size, _ = score_image(
+        score, patch_map, grid_size, _image, score_meta = score_image(
             image_test, image_refs, model, local_radius=local_radius
         )
 
@@ -93,9 +94,14 @@ def export_sample(
             "image_size": [int(test_web.shape[0]), int(test_web.shape[1])],
             "original_size": [int(image_test.shape[0]), int(image_test.shape[1])],
             "local_radius": int(local_radius),
-            "edge_size": int(args.edge_size),
+            "edge_size": int(edge_size),
             "patch_map": flat_map,
-            "default_threshold": 0.3,
+            "default_threshold": (
+                0.5
+                if score_meta.get("score_mode") in ("fixed", "relative")
+                else 0.3
+            ),
+            **{k: v for k, v in score_meta.items() if v is not None},
         }
         (sample_dir / "meta.json").write_text(
             json.dumps(meta, ensure_ascii=False), encoding="utf-8"
@@ -143,7 +149,12 @@ def main() -> None:
         zip_path = zip_path.resolve()
         print(f"Exporting {zip_path.name} ...")
         meta = export_sample(
-            zip_path, out_dir, model, args.local_radius, args.max_edge
+            zip_path,
+            out_dir,
+            model,
+            args.local_radius,
+            args.max_edge,
+            args.edge_size,
         )
         catalog.append(
             {
