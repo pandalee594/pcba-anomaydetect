@@ -120,12 +120,12 @@
 
   <div id="uploadControls" class="controls">
     <div class="upload-row">
-      <div class="drop-zone gold-zone" id="goldDrop" tabindex="0" role="button" aria-label="拖入或点击上传金版">
-        <input type="file" id="goldFile" accept="image/*" />
+      <div class="drop-zone gold-zone" id="goldDrop" tabindex="0" role="button" aria-label="拖入或点击上传金版（可多张）">
+        <input type="file" id="goldFile" accept="image/*" multiple />
         <div class="drop-empty">
           <div class="drop-icon">🟡</div>
-          <p class="drop-title">金版 Gold</p>
-          <p class="drop-sub">拖放图片到这里，或点击选择</p>
+          <p class="drop-title">金版 Gold（可多张）</p>
+          <p class="drop-sub">可多选；已有金版时再拖会追加，不清空不覆盖</p>
         </div>
         <img class="drop-preview" id="goldPreview" alt="gold preview" />
         <div class="drop-meta" id="goldMeta"></div>
@@ -144,7 +144,7 @@
     <div class="upload-actions">
       <button type="button" class="btn" id="runBtn">运行检测</button>
       <button type="button" class="btn-secondary" id="clearUploadBtn">清空</button>
-      <span class="hint" id="uploadHint">点「自定义上传」→ 左右各拖一张 → 框内出现缩略图 → 点绿色「运行检测」</span>
+      <span class="hint" id="uploadHint">点「自定义上传」→ 左侧可多张金版、右侧一张测试图 → 点绿色「运行检测」</span>
     </div>
   </div>
 
@@ -161,6 +161,11 @@
       <label for="edgeSize">推理精度 edge-size（短边）</label>
       <select id="edgeSize"></select>
       <span class="hint" id="edgeSizeHint">672 默认 · 越高 patch 越小，小缺陷越好，但更慢</span>
+    </div>
+    <div class="edge-wrap">
+      <label for="featureLayers">特征层（实验）</label>
+      <select id="featureLayers"></select>
+      <span class="hint" id="featureLayersHint">默认仅顶层 · 末4层=中高+顶拼接，回退选「仅顶层」</span>
     </div>
     <div class="edge-wrap">
       <label for="segMode">分割模式</label>
@@ -197,10 +202,10 @@
       </div>
     </div>
     <div class="toggles">
-      <label><input type="checkbox" id="showHeat" checked /> 热力图</label>
-      <label><input type="checkbox" id="showBoxes" checked /> 缺陷框</label>
+      <label><input type="checkbox" id="showHeat" /> 热力图</label>
+      <label><input type="checkbox" id="showMask" checked /> 分割 mask（主）</label>
+      <label><input type="checkbox" id="showBoxes" /> 缺陷框（可选）</label>
       <label><input type="checkbox" id="patchBoxes" /> 按 patch 画框</label>
-      <label><input type="checkbox" id="showMask" /> 显示二值掩膜</label>
     </div>
     <div class="stats" id="stats"></div>
   </div>
@@ -214,10 +219,15 @@
     let meta = null, patchGrid = null, goldImg = null, testImg = null;
     let currentMode = "preset";
     let edgeSizeOptions = [];
+    let featureLayerOptions = [];
     let weightOptions = [];
 
     function getSelectedEdgeSize() {
       return parseInt($("edgeSize").value, 10) || 672;
+    }
+
+    function getSelectedFeatureLayers() {
+      return parseInt($("featureLayers").value, 10) || 1;
     }
 
     function getSelectedWeightsId() {
@@ -230,6 +240,14 @@
       $("edgeSizeHint").textContent = opt
         ? `${opt.label} · ${opt.hint}`
         : `edge-size ${val} · 越高越细、越慢`;
+    }
+
+    function updateFeatureLayersHint() {
+      const val = getSelectedFeatureLayers();
+      const opt = featureLayerOptions.find(o => o.value === val);
+      $("featureLayersHint").textContent = opt
+        ? `${opt.label} · ${opt.hint}`
+        : `末 ${val} 层拼接`;
     }
 
     function updateWeightHint() {
@@ -252,6 +270,24 @@
       });
       sel.value = String(defaultVal || 672);
       updateEdgeHint();
+    }
+
+    function populateFeatureLayerOptions(options, defaultVal) {
+      featureLayerOptions = options || [
+        { value: 1, label: "仅顶层", hint: "默认" },
+        { value: 4, label: "末 4 层拼接", hint: "实验" },
+      ];
+      const sel = $("featureLayers");
+      if (!sel) return;
+      sel.innerHTML = "";
+      featureLayerOptions.forEach(o => {
+        const opt = document.createElement("option");
+        opt.value = o.value;
+        opt.textContent = `${o.label} — ${o.hint}`;
+        sel.appendChild(opt);
+      });
+      sel.value = String(defaultVal || 1);
+      updateFeatureLayersHint();
     }
 
     function populateWeightOptions(options, defaultId, keepCurrent) {
@@ -525,20 +561,28 @@
 
       if ($("showMask") && $("showMask").checked) {
         const ph = imgH / gh * sy, pw = imgW / gw * sx;
-        ctx.fillStyle = "rgba(34, 197, 94, 0.35)";
+        // Primary output: dense segmentation mask
+        ctx.fillStyle = "rgba(239, 68, 68, 0.42)";
         for (let i = 0; i < gh; i++) for (let j = 0; j < gw; j++) {
           if (!mask[i * gw + j]) continue;
-          ctx.fillRect(j * pw, i * ph, pw, ph);
+          ctx.fillRect(j * pw, i * ph, pw + 0.5, ph + 0.5);
+        }
+        // outline per active patch edge (cheap)
+        ctx.strokeStyle = "rgba(255, 80, 80, 0.9)";
+        ctx.lineWidth = Math.max(1, Math.min(dispW, dispH) / 500);
+        for (let i = 0; i < gh; i++) for (let j = 0; j < gw; j++) {
+          if (!mask[i * gw + j]) continue;
+          ctx.strokeRect(j * pw, i * ph, pw, ph);
         }
       }
 
+      const regions = computeRegions(mask, $("patchBoxes") && $("patchBoxes").checked);
       if ($("showBoxes").checked) {
-        const regions = computeRegions(mask, $("patchBoxes").checked);
         ctx.lineWidth = Math.max(1.5, Math.min(dispW, dispH) / 300);
         ctx.font = `${Math.max(11, ctx.lineWidth * 3.5)}px sans-serif`;
         regions.forEach((r, k) => {
           const x = r.x * sx, y = r.y * sy, w = r.w * sx, h = r.h * sy;
-          ctx.strokeStyle = "#ef4444";
+          ctx.strokeStyle = "#fbbf24";
           ctx.strokeRect(x, y, w, h);
           const lab = `#${k + 1} ${r.maxScore.toFixed(2)}`;
           const tw = ctx.measureText(lab).width + 8;
@@ -549,11 +593,31 @@
           ctx.fillStyle = "#fde047";
           ctx.fillText(lab, x + 4, ty - 6);
         });
-        updateStats(segLabel, regions);
-      } else updateStats(segLabel, []);
+      }
+      updateStats(segLabel, mask, regions);
     }
 
-    function updateStats(segLabel, regions) {
+    function formatInferTime(metaObj) {
+      if (!metaObj) return "";
+      const ms = metaObj.inference_ms != null
+        ? metaObj.inference_ms
+        : (metaObj.timing && metaObj.timing.total_ms);
+      if (ms == null || Number.isNaN(Number(ms))) return "";
+      const hit = metaObj.gold_cache_hit
+        || (metaObj.timing && metaObj.timing.gold_cache_hit);
+      const t = metaObj.timing || {};
+      let detail = `${Number(ms).toFixed(0)} ms`;
+      if (t.gold_feat_ms != null && t.test_and_match_ms != null) {
+        detail += hit
+          ? `（金版缓存 · 测图 ${Number(t.test_and_match_ms).toFixed(0)} ms）`
+          : `（金版 ${Number(t.gold_feat_ms).toFixed(0)} + 测图 ${Number(t.test_and_match_ms).toFixed(0)} ms）`;
+      } else if (hit) {
+        detail += " · 金版缓存";
+      }
+      return detail;
+    }
+
+    function updateStats(segLabel, mask, regions) {
       const orig = meta.original_size ? `${meta.original_size[1]}×${meta.original_size[0]}` : "-";
       const disp = `${meta.image_size[1]}×${meta.image_size[0]}`;
       const edge = meta.edge_size || getSelectedEdgeSize();
@@ -561,16 +625,31 @@
         ? `${meta.patch_px_original[1]}×${meta.patch_px_original[0]} px`
         : "-";
       const wlabel = meta.weights_label || meta.weights_id || getSelectedWeightsId();
+      const flabel = meta.feature_layers_label
+        || (meta.feature_layers != null ? `末${meta.feature_layers}层` : null)
+        || null;
+      const ntmpl = meta.num_templates != null ? meta.num_templates : 1;
+      const timeLabel = formatInferTime(meta);
+      const badge = $("goldCountBadge");
+      if (badge) badge.textContent = ntmpl > 1 ? `· ${ntmpl} 张模板` : "";
+      const maskArr = mask || [];
+      const maskPx = maskArr.reduce((s, v) => s + (v ? 1 : 0), 0);
+      const maskPct = maskArr.length ? (100 * maskPx / maskArr.length) : 0;
+      const nInst = (regions && regions.length) || 0;
       $("stats").innerHTML = `
+        <span>输出 <strong>seg mask</strong></span>
         <span>分割 <strong>${segLabel || getSegMode()}</strong></span>
         <span>权重 <strong>${wlabel}</strong></span>
+        <span>模板 <strong>${ntmpl}</strong></span>
+        ${flabel ? `<span>特征 <strong>${flabel}</strong></span>` : ""}
         <span>edge <strong>${edge}</strong></span>
         <span>patch≈ <strong>${patch}</strong></span>
         <span>score <strong>${meta.anomaly_score.toFixed(3)}</strong></span>
+        <span>mask <strong>${maskPct.toFixed(2)}%</strong></span>
+        <span>实例 <strong>${nInst}</strong></span>
         <span>heat_max <strong>${meta.heat_max.toFixed(3)}</strong></span>
-        <span>p99 <strong>${meta.heat_p99.toFixed(3)}</strong></span>
         <span>grid <strong>${meta.grid_size[0]}×${meta.grid_size[1]}</strong></span>
-        <span>框 <strong>${regions.length}</strong></span>
+        ${timeLabel ? `<span>推理 <strong>${timeLabel}</strong></span>` : ""}
         <span>展示 <strong>${disp}</strong></span>
         <span>原图 <strong>${orig}</strong></span>`;
     }
@@ -592,17 +671,17 @@
     function renderPanels() {
       $("main").innerHTML = `
         <div class="panel">
-          <div class="panel-head">Gold 金版</div>
+          <div class="panel-head">Gold 金版 <span id="goldCountBadge" style="color:var(--muted);font-weight:500"></span></div>
           <div class="canvas-wrap"><img id="goldImg" alt="gold" /></div>
           <div class="legend">参考模板</div>
         </div>
         <div class="panel">
-          <div class="panel-head">Test + defects</div>
+          <div class="panel-head">Test + seg mask</div>
           <div class="canvas-wrap">
             <img id="testImg" alt="test" />
             <canvas id="overlay" class="overlay-canvas"></canvas>
           </div>
-          <div class="legend">固定阈值 / 自适应二值化 / Otsu · 可开「显示二值掩膜」</div>
+          <div class="legend">主输出：分割 mask · 框/热力可选</div>
         </div>`;
       $("goldImg").src = goldImg.src;
       $("testImg").src = testImg.src;
@@ -646,9 +725,10 @@
     async function loadPreset(id) {
       const edge = getSelectedEdgeSize();
       const wid = getSelectedWeightsId();
-      $("main").innerHTML = `<div class="loading">推理中 · ${wid} · edge=${edge} … 切换权重首次加载较慢</div>`;
+      const layers = getSelectedFeatureLayers();
+      $("main").innerHTML = `<div class="loading">推理中 · ${wid} · edge=${edge} · layers=${layers} …</div>`;
       const resp = await fetch(
-        `/api/sample/${encodeURIComponent(id)}?edge_size=${edge}&weights_id=${encodeURIComponent(wid)}`
+        `/api/sample/${encodeURIComponent(id)}?edge_size=${edge}&weights_id=${encodeURIComponent(wid)}&feature_layers=${layers}`
       );
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || resp.statusText);
@@ -658,17 +738,37 @@
     async function onInferSettingsChange() {
       updateEdgeHint();
       updateWeightHint();
+      updateFeatureLayersHint();
       if (inferBusy) return;
       if (currentMode === "preset") {
         const id = $("sampleSelect").value;
         if (id) await loadPreset(id);
-      } else if (uploadState.gold && uploadState.test) {
+      } else if (uploadState.golds.length && uploadState.test) {
         await runUpload();
       }
     }
 
-    const uploadState = { gold: null, test: null };
+    const uploadState = { golds: [], test: null };
     let inferBusy = false;
+    /** Server-side gold feature cache handle after a successful infer. */
+    let goldServerCache = null; // { keys, edge, weights, layers, goldSig }
+
+    function goldFilesSig(files) {
+      return (files || []).map(f => `${f.name}|${f.size}|${f.lastModified}`).join(";");
+    }
+
+    function canReuseGoldCache(golds, edge, wid, layers) {
+      const files = (golds || []).map(g => g.file);
+      return !!(
+        goldServerCache
+        && goldServerCache.keys
+        && goldServerCache.keys.length === files.length
+        && goldServerCache.goldSig === goldFilesSig(files)
+        && goldServerCache.edge === edge
+        && goldServerCache.weights === wid
+        && goldServerCache.layers === layers
+      );
+    }
 
     function formatSize(bytes) {
       if (bytes < 1024) return `${bytes} B`;
@@ -683,14 +783,16 @@
     }
 
     function syncFromInputs() {
-      for (const kind of ["gold", "test"]) {
-        const f = $(`${kind}File`)?.files?.[0];
-        if (f && !uploadState[kind]) setUploadFile(kind, f, { silent: true });
+      const gf = $("goldFile")?.files;
+      if (gf && gf.length && !uploadState.golds.length) {
+        setGoldFiles([...gf], { silent: true });
       }
+      const tf = $("testFile")?.files?.[0];
+      if (tf && !uploadState.test) setUploadFile("test", tf, { silent: true });
     }
 
     function updateUploadHint() {
-      const g = !!uploadState.gold, t = !!uploadState.test;
+      const g = uploadState.golds.length > 0, t = !!uploadState.test;
       const hint = $("uploadHint");
       const btn = $("runBtn");
       if (!hint || !btn) return;
@@ -701,22 +803,93 @@
         btn.classList.add("busy");
         btn.disabled = true;
       } else if (g && t) {
-        hint.textContent = `已就绪：${uploadState.gold.file.name} + ${uploadState.test.file.name} → 点绿色按钮`;
-        btn.textContent = "运行检测";
+        const reuse = canReuseGoldCache(
+          uploadState.golds,
+          getSelectedEdgeSize(),
+          getSelectedWeightsId(),
+          getSelectedFeatureLayers()
+        );
+        const n = uploadState.golds.length;
+        hint.textContent = reuse
+          ? `金版特征已缓存 ✓（${n} 张）· 当前只推测试图（${uploadState.test.file.name}）→ 点绿色按钮`
+          : `已就绪：${n} 张金版 + ${uploadState.test.file.name} → 点绿色按钮`;
+        btn.textContent = reuse ? "只推测试图" : "运行检测";
         btn.classList.add("ready");
         btn.disabled = false;
       } else {
         hint.textContent = g
-          ? "金版缩略图已有 ✓ · 还差右侧测试图"
+          ? `金版 ${uploadState.golds.length} 张 ✓（再拖左侧可追加）· 还差右侧测试图`
           : t
-            ? "测试图缩略图已有 ✓ · 还差左侧金版"
+            ? "测试图缩略图已有 ✓ · 还差左侧金版（可多张，再拖会追加）"
             : "注意：下方主区域的图是预设样本结果，不是上传缩略图。请拖到上面两个虚线框里。";
         btn.textContent = "运行检测";
         btn.disabled = false;
       }
     }
 
+    function setGoldFiles(fileList, opts = {}) {
+      const files = [...fileList].filter(isImageFile);
+      if (!files.length) {
+        if (!opts.silent) alert("请拖入图片文件（PNG / JPG / BMP / WEBP 等）");
+        return;
+      }
+      // Default: append when templates already exist (avoid accidental overwrite).
+      const append = opts.append != null
+        ? !!opts.append
+        : (uploadState.golds.length > 0 && !opts.replace);
+      goldServerCache = null;
+
+      const incoming = files.map(file => ({ file, url: URL.createObjectURL(file) }));
+      if (append) {
+        const seen = new Set(uploadState.golds.map(g => goldFilesSig([g.file])));
+        for (const item of incoming) {
+          const sig = goldFilesSig([item.file]);
+          if (seen.has(sig)) {
+            URL.revokeObjectURL(item.url);
+            continue;
+          }
+          seen.add(sig);
+          uploadState.golds.push(item);
+        }
+      } else {
+        for (const g of uploadState.golds) {
+          if (g.url) URL.revokeObjectURL(g.url);
+        }
+        uploadState.golds = incoming;
+      }
+
+      refreshGoldPreview();
+      console.log("[upload] golds", uploadState.golds.map(g => g.file.name), append ? "(append)" : "(replace)");
+      updateUploadHint();
+      if (!opts.silent && uploadState.golds.length && uploadState.test) runUpload();
+    }
+
+    function refreshGoldPreview() {
+      const zone = $("goldDrop");
+      const preview = $("goldPreview");
+      const meta = $("goldMeta");
+      const n = uploadState.golds.length;
+      if (!n) {
+        zone.classList.remove("filled");
+        preview.removeAttribute("src");
+        preview.style.display = "";
+        meta.textContent = "";
+        return;
+      }
+      zone.classList.add("filled");
+      preview.style.display = "block";
+      preview.src = uploadState.golds[n - 1].url; // show latest added
+      const names = uploadState.golds.map(g => g.file.name).join(", ");
+      meta.textContent = n > 1
+        ? `${n} 张金版（再拖追加）· ${names}`
+        : `${uploadState.golds[0].file.name} · ${formatSize(uploadState.golds[0].file.size)} · 再拖可追加`;
+    }
+
     function setUploadFile(kind, file, opts = {}) {
+      if (kind === "gold") {
+        setGoldFiles([file], opts);
+        return;
+      }
       if (!isImageFile(file)) {
         if (!opts.silent) alert("请拖入图片文件（PNG / JPG / BMP / WEBP 等）");
         return;
@@ -726,20 +899,24 @@
       uploadState[kind] = { file, url };
       const zone = $(kind + "Drop");
       const preview = $(kind + "Preview");
-      const meta = $(kind + "Meta");
+      const metaEl = $(kind + "Meta");
       zone.classList.add("filled");
       preview.style.display = "block";
       preview.src = url;
-      meta.textContent = file.name + " · " + formatSize(file.size);
+      metaEl.textContent = file.name + " · " + formatSize(file.size);
       console.log("[upload]", kind, file.name, file.size, file.type);
       updateUploadHint();
-      if (!opts.silent && uploadState.gold && uploadState.test) runUpload();
+      if (!opts.silent && uploadState.golds.length && uploadState.test) runUpload();
     }
 
     function clearUploads() {
+      for (const g of uploadState.golds) {
+        if (g.url) URL.revokeObjectURL(g.url);
+      }
+      uploadState.golds = [];
+      if (uploadState.test && uploadState.test.url) URL.revokeObjectURL(uploadState.test.url);
+      uploadState.test = null;
       for (const kind of ["gold", "test"]) {
-        if (uploadState[kind] && uploadState[kind].url) URL.revokeObjectURL(uploadState[kind].url);
-        uploadState[kind] = null;
         $(kind + "Drop").classList.remove("filled");
         const preview = $(kind + "Preview");
         preview.removeAttribute("src");
@@ -747,6 +924,7 @@
         $(kind + "Meta").textContent = "";
         $(kind + "File").value = "";
       }
+      goldServerCache = null;
       inferBusy = false;
       updateUploadHint();
     }
@@ -763,7 +941,11 @@
         if (e.key === "Enter" || e.key === " ") { e.preventDefault(); input.click(); }
       });
       input.addEventListener("change", () => {
-        if (input.files[0]) setUploadFile(kind, input.files[0]);
+        if (kind === "gold") {
+          if (input.files && input.files.length) setGoldFiles([...input.files]);
+        } else if (input.files[0]) {
+          setUploadFile(kind, input.files[0]);
+        }
       });
       input.addEventListener("click", (e) => e.stopPropagation());
 
@@ -781,38 +963,86 @@
         e.preventDefault();
         e.stopPropagation();
         zone.classList.remove("dragover");
-        const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-        if (file) setUploadFile(kind, file);
+        const files = e.dataTransfer && e.dataTransfer.files
+          ? [...e.dataTransfer.files].filter(isImageFile)
+          : [];
+        if (kind === "gold") {
+          if (files.length) setGoldFiles(files);
+        } else if (files[0]) {
+          setUploadFile(kind, files[0]);
+        }
       });
     }
 
     async function runUpload() {
       syncFromInputs();
-      const gf = uploadState.gold && uploadState.gold.file;
+      const golds = uploadState.golds;
       const tf = uploadState.test && uploadState.test.file;
-      if (!gf || !tf) {
-        alert("请先在上面两个虚线框里各放入一张图（要看到框内缩略图）。\n下方主区域的图只是预设样本，不算上传。");
+      if (!golds.length || !tf) {
+        alert("请先放入至少一张金版和一张测试图（要看到框内缩略图）。\n下方主区域的图只是预设样本，不算上传。");
         return;
       }
       if (inferBusy) return;
       inferBusy = true;
       updateUploadHint();
-      $("main").innerHTML = '<div class="loading">正在 POST /api/infer … 请看终端是否出现该日志</div>';
+      const edge = getSelectedEdgeSize();
+      const wid = getSelectedWeightsId();
+      const layers = getSelectedFeatureLayers();
+      const reuseGold = canReuseGoldCache(golds, edge, wid, layers);
+      $("main").innerHTML = reuseGold
+        ? `<div class="loading">金版特征已缓存（${golds.length} 张）· 只上传/推理测试图 …</div>`
+        : `<div class="loading">正在 POST /api/infer · ${golds.length} 张金版 …</div>`;
       const fd = new FormData();
-      fd.append("gold", gf, gf.name || "gold.png");
       fd.append("test", tf, tf.name || "test.png");
-      fd.append("edge_size", String(getSelectedEdgeSize()));
-      fd.append("weights_id", getSelectedWeightsId());
-      console.log("[infer] start", gf.name, tf.name, "edge", getSelectedEdgeSize(), "weights", getSelectedWeightsId());
+      fd.append("edge_size", String(edge));
+      fd.append("weights_id", wid);
+      fd.append("feature_layers", String(layers));
+      if (reuseGold) {
+        for (const k of goldServerCache.keys) fd.append("gold_cache_key", k);
+      } else {
+        for (const g of golds) fd.append("gold", g.file, g.file.name || "gold.png");
+      }
+      console.log(
+        "[infer] start",
+        reuseGold ? `gold_cache×${goldServerCache.keys.length}` : golds.map(g => g.file.name),
+        tf.name,
+        "edge", edge,
+        "weights", wid,
+        "layers", layers
+      );
       try {
         const resp = await fetch("/api/infer", { method: "POST", body: fd });
         console.log("[infer] status", resp.status);
         let data;
         try { data = await resp.json(); }
         catch (err) { throw new Error("服务器返回非 JSON（HTTP " + resp.status + "）"); }
-        if (!resp.ok) throw new Error(data.error || resp.statusText);
+        if (!resp.ok) {
+          if (resp.status === 409) goldServerCache = null;
+          throw new Error(data.error || resp.statusText);
+        }
+        if (data.gold_cache_keys && data.gold_cache_keys.length) {
+          goldServerCache = {
+            keys: data.gold_cache_keys,
+            edge,
+            weights: wid,
+            layers,
+            goldSig: goldFilesSig(golds.map(g => g.file)),
+          };
+        } else if (data.gold_cache_key) {
+          goldServerCache = {
+            keys: String(data.gold_cache_key).split(",").filter(Boolean),
+            edge,
+            weights: wid,
+            layers,
+            goldSig: goldFilesSig(golds.map(g => g.file)),
+          };
+        }
         await applyMeta(data);
-        $("uploadHint").textContent = "检测完成 · 可拖动阈值看框，或清空后换图";
+        const timeLabel = formatInferTime(data);
+        const n = data.num_templates || golds.length;
+        $("uploadHint").textContent = timeLabel
+          ? `检测完成 · ${n} 张模板 · 推理 ${timeLabel} · 只换测试图可跳过金版上传`
+          : `检测完成 · ${n} 张模板 · 可拖动阈值看框`;
       } catch (e) {
         console.error("[infer] fail", e);
         $("main").innerHTML = '<div class="error">推理失败：' + e.message + '</div>';
@@ -840,6 +1070,9 @@
       $("clearUploadBtn").onclick = clearUploads;
       $("edgeSize").onchange = () => { onInferSettingsChange().catch(e => alert(e.message)); };
       $("weightSelect").onchange = () => { onInferSettingsChange().catch(e => alert(e.message)); };
+      if ($("featureLayers")) {
+        $("featureLayers").onchange = () => { onInferSettingsChange().catch(e => alert(e.message)); };
+      }
       $("refreshWeightsBtn").onclick = () => { refreshWeightOptions(); };
       if ($("segMode")) $("segMode").onchange = () => {
         syncSegModeUI();
@@ -863,19 +1096,30 @@
           { id: "dinov3_vitb16_pretrain_lvd1689m-73cec8be", label: "原版 ViT-B/16", hint: "base", model: "dinov3-vitb16", available: true },
           { id: "dinov3_vits16_pcba_lora_merged", label: "PCBA LoRA · ViT-S/16", hint: "微调", model: "dinov3-vits16", available: true },
         ];
+        const fallbackLayers = [
+          { value: 1, label: "仅顶层", hint: "默认 · 可回退" },
+          { value: 2, label: "末 2 层", hint: "顶层 + 稍浅一层" },
+          { value: 4, label: "末 4 层拼接", hint: "实验 · 中高+顶层融合" },
+        ];
         try {
           const cfgResp = await fetch("/api/config");
           if (cfgResp.ok) {
             const cfg = await cfgResp.json();
             populateEdgeSizeOptions(cfg.edge_size_options || fallbackOpts, cfg.default_edge_size || 672);
+            populateFeatureLayerOptions(
+              cfg.feature_layer_options || fallbackLayers,
+              cfg.default_feature_layers || 1
+            );
             populateWeightOptions(cfg.weight_options || fallbackWeights, cfg.default_weights_id || fallbackWeights[0].id);
           } else {
             populateEdgeSizeOptions(fallbackOpts, 672);
+            populateFeatureLayerOptions(fallbackLayers, 1);
             populateWeightOptions(fallbackWeights, fallbackWeights[0].id);
             console.warn("[config] /api/config HTTP", cfgResp.status, "— 请重启 run_demo.py");
           }
         } catch (cfgErr) {
           populateEdgeSizeOptions(fallbackOpts, 672);
+          populateFeatureLayerOptions(fallbackLayers, 1);
           populateWeightOptions(fallbackWeights, fallbackWeights[0].id);
           console.warn("[config] fallback", cfgErr);
         }

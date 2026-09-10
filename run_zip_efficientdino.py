@@ -230,12 +230,12 @@ def main():
     tmp_root = Path(tempfile.mkdtemp(prefix="efficientdino_"))
     try:
         extract_dir = extract_zip(zip_path, tmp_root)
-        gold_path, test_path = find_zip_images(extract_dir)
+        gold_paths, test_path = find_zip_images(extract_dir)
 
-        image_ref = load_rgb(gold_path)
+        image_ref = load_rgb(gold_paths[0])
         image_test = load_rgb(test_path)
 
-        print(f"Gold: {gold_path.name}")
+        print(f"Gold: {gold_paths[0].name} (+{len(gold_paths)-1} more ignored by EfficientViT path)")
         print(f"Test: {test_path.name}")
         print(f"Gold shape: {image_ref.shape}, Test shape: {image_test.shape}")
 
@@ -257,7 +257,7 @@ def main():
         meta_path = out_dir / "result.json"
 
         full_map = dists2map(patch_map, image_scored.shape)
-        _, regions = build_defect_mask(
+        defect_mask, regions = build_defect_mask(
             full_map,
             threshold=args.threshold,
             min_area=args.min_area,
@@ -265,24 +265,31 @@ def main():
         )
         strict_mask = strict_defect_pixels(full_map, args.threshold)
 
+        mask_path = out_dir / "mask.png"
+        cv2.imwrite(str(mask_path), (defect_mask.astype(np.uint8) * 255))
+
         save_result_image(
             image_ref,
             image_scored,
-            regions,
+            defect_mask,
             threshold=args.threshold,
             anomaly_score=score,
             local_radius=args.local_radius,
             out_path=result_img_path,
+            regions=regions,
+            draw_boxes=False,
         )
 
         meta = {
             "zip_path": str(zip_path),
-            "gold_file": gold_path.name,
+            "gold_file": gold_paths[0].name,
             "test_file": test_path.name,
+            "output_type": "segmentation_mask",
             "anomaly_score": score,
             "threshold": args.threshold,
             "heat_max": float(full_map.max()),
             "heat_p99": float(np.percentile(full_map, 99)),
+            "mask_area_px": int(defect_mask.sum()),
             "defect_count": len(regions),
             "defect_area_px": int(strict_mask.sum()),
             "defect_regions": regions,
@@ -297,7 +304,10 @@ def main():
             "local_radius": args.local_radius,
             "match_mode": "local" if args.local_radius > 0 else "same_position",
             "dilate": args.dilate,
-            "outputs": {"result_image": str(result_img_path)},
+            "outputs": {
+                "result_image": str(result_img_path),
+                "mask_png": str(mask_path),
+            },
         }
         meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
 
@@ -311,13 +321,14 @@ def main():
         else:
             print("Mode: same-position patch compare")
         print(
-            f"Threshold: {args.threshold}  ->  {len(regions)} defect region(s), "
-            f"{strict_mask.sum()} px (strict)"
+            f"Seg mask: thr={args.threshold} → {int(defect_mask.sum())} px, "
+            f"{len(regions)} instance(s)"
         )
         print(f"Grid: {list(grid_size)}  heat_max={full_map.max():.3f}  heat_p99={np.percentile(full_map, 99):.3f}")
         print(f"Results saved to: {out_dir}")
-        print("  result.png:  gold | test+boxes")
-        print("  result.json: scores and bbox metadata")
+        print("  mask.png:    binary segmentation mask (primary)")
+        print("  result.png:  gold | test+mask overlay")
+        print("  result.json: scores and optional instance metadata")
     finally:
         if args.keep_extract:
             kept = out_dir / "extracted"

@@ -51,12 +51,13 @@ def export_sample(
     tmp_root = Path(tempfile.mkdtemp(prefix="demo_export_"))
     try:
         extract_dir = extract_zip(zip_path, tmp_root)
-        gold_path, test_path = find_zip_images(extract_dir)
+        gold_paths, test_path = find_zip_images(extract_dir)
 
-        image_ref = load_rgb(gold_path)
+        image_refs = [load_rgb(p) for p in gold_paths]
         image_test = load_rgb(test_path)
+        image_ref = image_refs[0]
         score, patch_map, grid_size, _ = score_image(
-            image_test, image_ref, model, local_radius=local_radius
+            image_test, image_refs, model, local_radius=local_radius
         )
 
         gold_web, _ = resize_for_web(image_ref, max_edge)
@@ -80,7 +81,9 @@ def export_sample(
         meta = {
             "id": zip_path.stem,
             "zip_path": str(zip_path.resolve()),
-            "gold_file": gold_path.name,
+            "gold_file": gold_paths[0].name,
+            "gold_files": [p.name for p in gold_paths],
+            "num_templates": len(gold_paths),
             "test_file": test_path.name,
             "backbone": "dinov3-vits16",
             "anomaly_score": float(score),

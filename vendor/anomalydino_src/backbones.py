@@ -354,15 +354,31 @@ class DINOv3Wrapper(VisionTransformerWrapper):
         grid_size = (cropped_height // self.patch_size, cropped_width // self.patch_size)
         return image_tensor, grid_size
 
-    def extract_features(self, image_tensor):
+    def extract_features(self, image_tensor, n_last_layers: int | None = None):
+        """Patch tokens from the last ``n_last_layers`` blocks.
+
+        ``n_last_layers=1`` (default): top block only — original behavior.
+        ``n_last_layers>1``: L2-normalize each block then concat channels
+        (e.g. 4 ≈ mid-high + top fusion; set back to 1 to roll back).
+        """
+        n = int(n_last_layers if n_last_layers is not None else getattr(self, "n_last_layers", 1))
+        n = max(1, n)
         with torch.inference_mode():
             if self.half_precision:
                 image_batch = image_tensor.unsqueeze(0).half().to(self.device)
             else:
                 image_batch = image_tensor.unsqueeze(0).to(self.device)
 
-            tokens = self.model.get_intermediate_layers(image_batch)[0].squeeze()
-        return tokens.cpu().numpy()
+            layer_tokens = self.model.get_intermediate_layers(image_batch, n=n)
+            if n == 1:
+                return layer_tokens[0].squeeze(0).float().cpu().numpy()
+
+            parts = []
+            for tok in layer_tokens:
+                x = tok.squeeze(0).float()
+                x = x / (torch.linalg.vector_norm(x, dim=-1, keepdim=True) + 1e-8)
+                parts.append(x)
+            return torch.cat(parts, dim=-1).cpu().numpy()
 
     def get_embedding_visualization(self, tokens, grid_size, resized_mask=None, normalize=True):
         pca = PCA(n_components=3, svd_solver="randomized")
@@ -385,15 +401,21 @@ class DINOv3Wrapper(VisionTransformerWrapper):
         return np.ones(img_features.shape[0], dtype=bool)
 
 
-def get_model(model_name, device, smaller_edge_size=448, weights: str | None = None):
+def get_model(
+    model_name,
+    device,
+    smaller_edge_size=448,
+    weights: str | None = None,
+    n_last_layers: int = 1,
+):
     print(f"Loading model: {model_name}")
     print(f"Device: {device}")
     print(f"Smaller edge size: {smaller_edge_size}")
 
     if model_name.startswith("vit"):
-        return ViTWrapper(model_name, device, smaller_edge_size)
+        wrapper = ViTWrapper(model_name, device, smaller_edge_size)
     elif model_name.startswith("dinov2"):
-        return DINOv2Wrapper(model_name, device, smaller_edge_size)
+        wrapper = DINOv2Wrapper(model_name, device, smaller_edge_size)
     elif model_name.startswith("dinov3") or model_name.startswith("facebook/dinov3"):
         short_name = model_name
         if model_name.startswith("facebook/dinov3"):
@@ -401,6 +423,11 @@ def get_model(model_name, device, smaller_edge_size=448, weights: str | None = N
                 if hf_id == model_name:
                     short_name = alias
                     break
-        return DINOv3Wrapper(short_name, device, smaller_edge_size, weights=weights)
+        wrapper = DINOv3Wrapper(short_name, device, smaller_edge_size, weights=weights)
     else:
         raise ValueError(f"Unknown model name: {model_name}")
+
+    wrapper.n_last_layers = max(1, int(n_last_layers))
+    if wrapper.n_last_layers > 1:
+        print(f"Feature layers: last {wrapper.n_last_layers} blocks (concat)")
+    return wrapper

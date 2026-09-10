@@ -16,9 +16,11 @@ ASSETS_DIR = DEMO_DIR / "assets"
 sys.path.insert(0, str(DEMO_DIR))
 from infer_backend import (  # noqa: E402
     DEFAULT_EDGE_SIZE,
+    DEFAULT_FEATURE_LAYERS,
     DEFAULT_MAX_EDGE,
     DEFAULT_WEIGHTS_ID,
     EDGE_SIZE_OPTIONS,
+    FEATURE_LAYER_OPTIONS,
     list_weight_options,
     load_preset_meta,
     read_upload_image,
@@ -67,6 +69,8 @@ def api_config():
         {
             "default_edge_size": DEFAULT_EDGE_SIZE,
             "edge_size_options": EDGE_SIZE_OPTIONS,
+            "default_feature_layers": DEFAULT_FEATURE_LAYERS,
+            "feature_layer_options": FEATURE_LAYER_OPTIONS,
             "default_max_display_edge": DEFAULT_MAX_EDGE,
             "default_weights_id": DEFAULT_WEIGHTS_ID,
             "weight_options": list_weight_options(),
@@ -93,9 +97,16 @@ def api_sample(sample_id: str):
     max_edge = int(request.args.get("max_edge", DEFAULT_MAX_EDGE))
     edge_size = int(request.args.get("edge_size", DEFAULT_EDGE_SIZE))
     weights_id = request.args.get("weights_id", DEFAULT_WEIGHTS_ID)
+    feature_layers = int(request.args.get("feature_layers", DEFAULT_FEATURE_LAYERS))
     try:
         return jsonify(
-            load_preset_meta(sample_dir, max_edge, edge_size, weights_id=weights_id)
+            load_preset_meta(
+                sample_dir,
+                max_edge,
+                edge_size,
+                weights_id=weights_id,
+                feature_layers=feature_layers,
+            )
         )
     except Exception as exc:
         return jsonify({"error": str(exc)}), 500
@@ -103,23 +114,37 @@ def api_sample(sample_id: str):
 
 @app.post("/api/infer")
 def api_infer():
-    if "gold" not in request.files or "test" not in request.files:
-        return jsonify({"error": "need gold and test image files"}), 400
+    if "test" not in request.files:
+        return jsonify({"error": "need test image file"}), 400
+
+    gold_cache_keys = request.form.getlist("gold_cache_key")
+    # Also accept comma-joined single field
+    if len(gold_cache_keys) == 1 and "," in gold_cache_keys[0]:
+        gold_cache_keys = [k for k in gold_cache_keys[0].split(",") if k.strip()]
+    gold_cache_keys = [k.strip() for k in gold_cache_keys if k and str(k).strip()]
+
+    gold_files = request.files.getlist("gold")
+    gold_files = [f for f in gold_files if f and f.filename]
+
+    if not gold_files and not gold_cache_keys:
+        return jsonify({"error": "need gold image(s) or gold_cache_key(s)"}), 400
+
     try:
-        gold = read_upload_image(request.files["gold"])
         test = read_upload_image(request.files["test"])
+        golds = [read_upload_image(f) for f in gold_files] if gold_files else None
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
 
     max_edge = int(request.form.get("max_edge", DEFAULT_MAX_EDGE))
     edge_size = int(request.form.get("edge_size", DEFAULT_EDGE_SIZE))
     weights_id = request.form.get("weights_id", DEFAULT_WEIGHTS_ID)
+    feature_layers = int(request.form.get("feature_layers", DEFAULT_FEATURE_LAYERS))
     local_radius = int(request.form.get("local_radius", 1))
     threshold = float(request.form.get("default_threshold", 0.3))
 
     try:
         result = run_pair_inference(
-            gold,
+            golds,
             test,
             edge_size=edge_size,
             local_radius=local_radius,
@@ -127,7 +152,11 @@ def api_infer():
             default_threshold=threshold,
             source_label="custom",
             weights_id=weights_id,
+            feature_layers=feature_layers,
+            gold_cache_keys=None if golds else gold_cache_keys,
         )
+    except KeyError as exc:
+        return jsonify({"error": str(exc)}), 409
     except Exception as exc:
         return jsonify({"error": str(exc)}), 500
     return jsonify(result)

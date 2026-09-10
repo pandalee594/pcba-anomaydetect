@@ -152,12 +152,13 @@ def main() -> None:
     tmp_root = Path(tempfile.mkdtemp(prefix="bench_anomalydino_"))
     try:
         extract_dir = extract_zip(zip_path, tmp_root)
-        gold_path, test_path = find_zip_images(extract_dir)
-        image_ref = load_rgb(gold_path)
+        gold_paths, test_path = find_zip_images(extract_dir)
+        image_refs = [load_rgb(p) for p in gold_paths]
         image_test = load_rgb(test_path)
+        image_ref = image_refs[0]
 
         print(f"Zip: {zip_path.name}")
-        print(f"Gold: {gold_path.name}")
+        print(f"Golds ({len(gold_paths)}): {[p.name for p in gold_paths]}")
         print(f"Test: {test_path.name}")
         print(f"Image shape: {image_ref.shape}")
         print(f"Model: {args.model}  device: {args.device}  edge-size: {args.edge_size}")
@@ -175,7 +176,7 @@ def main() -> None:
         for _ in range(args.warmup):
             score_image(
                 image_test,
-                image_ref,
+                image_refs,
                 model,
                 local_radius=args.local_radius,
             )
@@ -195,7 +196,7 @@ def main() -> None:
 
             score, patch_map, grid_size, image_scored = score_image(
                 image_test,
-                image_ref,
+                image_refs,
                 model,
                 local_radius=args.local_radius,
             )
